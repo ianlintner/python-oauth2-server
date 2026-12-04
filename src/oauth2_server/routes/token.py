@@ -49,7 +49,6 @@ from oauth2_server.config import Config
 from oauth2_server.errors import OAuthError, oauth_error
 from oauth2_server.keys import KeySet
 from oauth2_server.models import Client, Token, User
-from oauth2_server.security import decode_unverified_claims
 from oauth2_server.services.auth import scope_is_subset
 from oauth2_server.services.users import load_active_user
 from oauth2_server.services.claims_request import ClaimsSelection, select_id_token_claims

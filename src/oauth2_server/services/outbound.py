@@ -49,20 +49,9 @@ def _resolve_timeout(http_client: httpx.AsyncClient) -> float:
     return connect if connect is not None else _DEFAULT_RESOLVE_TIMEOUT
 
 
-async def post_to_public_https_target(
-    http_client: httpx.AsyncClient,
-    url: str,
-    *,
-    content: str,
-    headers: dict[str, str],
-) -> httpx.Response:
-    """POST to an `https` URL whose every resolved address is public.
-
-    The request is sent to the first resolved address (with the original
-    `Host` header and TLS server name), redirects are not followed, and the
-    caller's client timeout applies. Raises `OutboundTargetError` when the URL
-    is not https, has no host, or any resolved address is non-public.
-    """
+async def _pinned_url(http_client: httpx.AsyncClient, url: str) -> tuple[str, dict[str, str], str]:
+    """Resolve `url`, verify every address is public, return the pinned URL,
+    the Host/connection headers and the SNI hostname."""
     try:
         parsed = urlparse(url)
         host = parsed.hostname
@@ -103,17 +92,60 @@ async def post_to_public_https_target(
     netloc = f"{ip_text}:{port}" if parsed.port else ip_text
     pinned_url = parsed._replace(netloc=netloc).geturl()
     host_header = parsed.netloc.rsplit("@", 1)[-1]
-
     # The pinned IP is the URL host, so httpx's pool keys connections by
     # (scheme, IP, port) alone: a kept-alive connection whose TLS session was
     # authenticated for one hostname could be reused for another hostname
     # that resolves to the same address. `Connection: close` makes every
     # request use (and then discard) its own connection, authenticated for
-    # exactly this `sni_hostname`.
+    # exactly this SNI hostname.
+    headers = {"Host": host_header, "Connection": "close"}
+    return pinned_url, headers, host
+
+
+async def post_to_public_https_target(
+    http_client: httpx.AsyncClient,
+    url: str,
+    *,
+    content: str,
+    headers: dict[str, str],
+) -> httpx.Response:
+    """POST to an `https` URL whose every resolved address is public.
+
+    The request is sent to the first resolved address (with the original
+    `Host` header and TLS server name), redirects are not followed, and the
+    caller's client timeout applies. Raises `OutboundTargetError` when the URL
+    is not https, has no host, or any resolved address is non-public.
+    """
+    pinned_url, pinned_headers, sni_host = await _pinned_url(http_client, url)
     return await http_client.post(
         pinned_url,
         content=content,
-        headers={**headers, "Host": host_header, "Connection": "close"},
-        extensions={"sni_hostname": host},
+        headers={**headers, **pinned_headers},
+        extensions={"sni_hostname": sni_host},
         follow_redirects=False,
+    )
+
+
+async def get_from_public_https_target(
+    http_client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> httpx.Response:
+    """GET an `https` URL whose every resolved address is public.
+
+    Mirrors `post_to_public_https_target`: resolve-then-pin, original Host
+    header and TLS server name, redirects explicitly off, connection close
+    so a pinned-IP connection cannot be reused for a different hostname.
+    Raises `OutboundTargetError` when the URL is not https, has no host, or
+    any resolved address is non-public.
+    """
+    pinned_url, pinned_headers, sni_host = await _pinned_url(http_client, url)
+    return await http_client.get(
+        pinned_url,
+        headers={**(headers or {}), **pinned_headers},
+        extensions={"sni_hostname": sni_host},
+        follow_redirects=False,
+        timeout=timeout,
     )

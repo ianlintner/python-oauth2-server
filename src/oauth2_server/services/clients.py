@@ -214,12 +214,16 @@ def is_valid_jwks_uri(uri: str) -> bool:
       for the loopback interface),
     * loopback literals (`127.0.0.0/8`, `::1`),
     * link-local literals (`169.254.0.0/16`, `fe80::/10`), and
-    * the unspecified addresses (`0.0.0.0`, `::`).
+    * the unspecified addresses (`0.0.0.0`, `::`), and
+    * every other non-global range — private (`10/8`, `172.16/12`,
+      `192.168/16`, `fc00::/7`), shared/CGNAT (`100.64/10`), reserved,
+      multicast — including their IPv4-mapped forms.
 
     This is a registration-time guard, not a complete SSRF defense: a
     hostname that only resolves to a private address at fetch time still
-    passes. It removes the trivially-exploitable cases; DNS-rebinding-proof
-    egress filtering belongs at the network layer.
+    passes here. `services/outbound.py` checks the resolved address and
+    pins the connection to it at dispatch time; network-layer egress
+    filtering remains the deployment's responsibility.
     """
     parsed = urlparse(uri)
     if parsed.scheme != "https" or not parsed.netloc:
@@ -240,10 +244,12 @@ def is_valid_jwks_uri(uri: str) -> bool:
     if host == "localhost" or host.endswith(".localhost"):
         return False
 
-    # Belt and braces: an all-numeric-label host cannot be a legitimate
-    # registered name, so refuse it whether or not it parses as an address
-    # (e.g. an out-of-range integer that no normalizer below accepts).
-    if host.replace(".", "").isdigit():
+    # A host that is not an IP literal in any spelling is a registered name:
+    # intake cannot know where it resolves (that is checked at fetch time in
+    # `services/outbound.py`). A host made only of numeric labels that does
+    # not parse as an address is refused — no legitimate registered name has
+    # that shape, but resolvers still interpret it as an address.
+    if host.replace(".", "").isdigit() and _loose_ipv4(host) is None:
         return False
 
     try:
@@ -251,16 +257,13 @@ def is_valid_jwks_uri(uri: str) -> bool:
     except ValueError:
         address = _loose_ipv4(host)
         if address is None:
-            # A registered name, not an IP literal in any spelling — nothing
-            # more to check here.
             return True
     # Unwrap IPv4-mapped IPv6 (`::ffff:127.0.0.1`) explicitly: `is_loopback`
     # on the mapped form only became True in CPython 3.12.4+/3.13, so older
-    # 3.12 patch releases (as on CI) would let it through.
-    mapped = getattr(address, "ipv4_mapped", None)
-    if mapped is not None:
-        address = mapped
-    return not (address.is_loopback or address.is_link_local or address.is_unspecified)
+    # 3.12 patch releases (as on CI) would let it through. `is_public_address`
+    # performs the unwrap itself and rejects every private, reserved,
+    # multicast, link-local, loopback and unspecified range.
+    return is_public_address(address)
 
 
 BACKCHANNEL_LOGOUT_URI_ERROR = (

@@ -476,7 +476,11 @@ async def test_private_key_jwt_jwks_uri_fetched_once_and_cached(client_app):
         resp = await post_token(client_app, assertion_form(assertion))
         assert resp.status_code == 200, resp.text
 
-    assert fetches == ["https://client.example/jwks.json"]
+    # The fetch pins the validated DNS answer, so the transport sees the
+    # resolved address; the original host is carried in the Host header.
+    assert len(fetches) == 1
+    assert fetches[0].endswith("/jwks.json")
+    assert fetches[0].startswith("https://")
 
 
 async def test_jwks_fetch_uses_explicit_timeout(client_app):
