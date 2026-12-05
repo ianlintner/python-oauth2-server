@@ -253,6 +253,38 @@ def _salvage_old_aud(old_token: Token) -> list[str] | None:
     return None
 
 
+def _salvage_subject_cnf(subject: Token, presented: str) -> dict | None:
+    """Sender constraint of a token-exchange subject token.
+
+    `Token.cnf` is authoritative on rows issued with the dedicated column.
+    Legacy rows predating it may still be presented as a JWT; decode the
+    *presented* value (never the stored digest) in that case only. The stored
+    access token is a digest under current hashing-at-rest semantics and can
+    never be decoded.
+    """
+    recorded = _salvage_old_cnf(subject)
+    if recorded is not None or subject.cnf:
+        return recorded
+    found = decode_unverified_claims(presented).get("cnf")
+    return found if isinstance(found, dict) else None
+
+
+def _salvage_subject_aud(subject: Token, presented: str) -> list[str] | None:
+    """Audience of a token-exchange subject token.
+
+    Same record-first / legacy-presented-JWT fallback as `_salvage_subject_cnf`.
+    """
+    recorded = _salvage_old_aud(subject)
+    if recorded is not None or subject.audience:
+        return recorded
+    aud = decode_unverified_claims(presented).get("aud")
+    if isinstance(aud, str):
+        return [aud]
+    if isinstance(aud, list) and aud and all(isinstance(entry, str) for entry in aud):
+        return list(aud)
+    return None
+
+
 def _with_dpop_nonce(
     response: ORJSONResponse,
     client: Client,
@@ -1011,7 +1043,7 @@ async def token(request: Request) -> ORJSONResponse:
 
         # Sender constraint: a bound subject token stays bound, and the
         # caller must prove possession of the same key / certificate.
-        subject_cnf = _salvage_old_cnf(subject_token)
+        subject_cnf = _salvage_subject_cnf(subject_row, str(subject_token))
         issue_cnf = cnf
         if subject_cnf:
             bound_jkt = subject_cnf.get("jkt")
@@ -1051,7 +1083,7 @@ async def token(request: Request) -> ORJSONResponse:
             resource = validate_resource_for_client(client, config, form.get("resource"))
         except OAuthError as exc:
             return oauth_error(exc.error, exc.description, exc.status)
-        subject_audience = _salvage_old_aud(subject_token)
+        subject_audience = _salvage_subject_aud(subject_row, str(subject_token))
         carried_audience: list[str] | None = None
         if resource is not None:
             if subject_audience is None or resource not in subject_audience:
