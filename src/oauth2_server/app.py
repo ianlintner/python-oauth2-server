@@ -21,6 +21,7 @@ from oauth2_server.keys import seed_keyset
 from oauth2_server.middleware import (
     apply_security_headers,
     DenylistGuard,
+    FrontDoorGuard,
     MetricsMiddleware,
     security_csp_for_path,
 )
@@ -252,6 +253,12 @@ def create_app(
     # firing even for requests that would otherwise be denylisted.
     if config.resilience_enabled:
         app.add_middleware(ResilienceMiddleware)
+
+    # Optional Azure Front Door lock: reject requests lacking our profile's
+    # X-Azure-FDID (except /health, /ready). Sits inside MetricsMiddleware so
+    # rejections are still counted.
+    if config.required_front_door_id:
+        app.add_middleware(FrontDoorGuard, required_id=config.required_front_door_id)
 
     # Registered LAST of all — becomes the true outermost layer, wrapping
     # even DenylistGuard/RateLimit/Resilience, so it counts every

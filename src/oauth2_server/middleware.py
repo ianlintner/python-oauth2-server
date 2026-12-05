@@ -31,12 +31,13 @@ the check on.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import time
 from collections.abc import MutableMapping
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from oauth2_server.client_address import client_address
@@ -287,3 +288,39 @@ async def check_subject_denylisted_strict(storage, kind: str, value: str) -> str
         return None
     entry = await storage.find_denylist_entry(kind, value)
     return None if entry is None else entry.reason
+
+
+_FRONT_DOOR_EXEMPT_PATHS = frozenset({"/health", "/ready"})
+
+
+class FrontDoorGuard:
+    """Optional pure-ASGI guard that only admits traffic forwarded by our
+    Azure Front Door profile (`X-Azure-FDID` must equal the configured id).
+
+    `/health` and `/ready` are exempt: ACA probes them from inside the
+    replica without going through Front Door. The comparison is constant
+    time; the rejection log records only "missing" or "mismatch".
+    """
+
+    def __init__(self, app: ASGIApp, required_id: str) -> None:
+        self.app = app
+        self._required = required_id.encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] in _FRONT_DOOR_EXEMPT_PATHS:
+            await self.app(scope, receive, send)
+            return
+        presented = None
+        for name, value in scope.get("headers", []):
+            if name == b"x-azure-fdid":
+                presented = value
+                break
+        if presented is not None and hmac.compare_digest(presented, self._required):
+            await self.app(scope, receive, send)
+            return
+        logger.warning(
+            "front door check failed: X-Azure-FDID %s",
+            "missing" if presented is None else "mismatch",
+        )
+        response = PlainTextResponse("Forbidden", status_code=403, headers=_SECURITY_HEADERS)
+        await response(scope, receive, send)
