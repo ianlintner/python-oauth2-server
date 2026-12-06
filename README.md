@@ -4,7 +4,9 @@ Python port of [rust-oauth2-server](https://github.com/ianlintner/rust-oauth2-se
 
 - Same DB schema: `migrations/sql/` is vendored verbatim from the Rust repo (source of truth); both servers can share one Postgres.
 - RFC compliance tests ported 1:1 from the Rust suite act as the spec.
-- Stack: FastAPI, uvicorn+uvloop, Pydantic v2, SQLAlchemy async (raw SQL), PyJWT, argon2-cffi, cryptography (RS256/JWKS).
+- Stack: FastAPI, uvicorn+uvloop, Pydantic v2, SQLAlchemy async (raw SQL), PyJWT, argon2-cffi, `cryptography` (RS256/JWKS). Requires Python 3.12+.
+
+This server is the one behind production: `https://roauth2.cat-herding.net` runs this image on Azure Container Apps behind Azure Front Door (post-quantum TLS, `X25519MLKEM768`).
 
 ## Container deployment
 
@@ -14,7 +16,7 @@ The deployment must supply `OAUTH2_JWT_SECRET`, `OAUTH2_PUBLIC_URL`, and the pro
 
 The image defaults `OAUTH2_WORKERS=1`. Until the in-process PAR, key-rotation, DPoP replay, rate-limit, and event stores have shared persistence, deploy it in Azure Container Apps with `minReplicas: 1` and `maxReplicas: 1`; do not override the worker setting.
 
-Plan: `docs/plans/2026-07-19-python-oauth2-port.md` (Phase 1), `docs/plans/2026-07-19-python-oauth2-port-phase-2.md` (Phase 2), `docs/plans/2026-07-20-python-oauth2-port-phase-3a.md` (Phase 3a), `docs/plans/2026-07-20-python-oauth2-port-phase-3b.md` (Phase 3b), `docs/plans/2026-07-20-python-oauth2-port-phase-3c.md` (Phase 3c).
+Plan and status ledger: [`docs/plans/`](docs/plans/) holds the phase plans (1, 2, 3a–3d, 4a–4c) and [`docs/PHASE2-BACKLOG.md`](docs/PHASE2-BACKLOG.md) the running backlog with the accepted Rust divergences and the Phase 4 roadmap. The sections below are named by the phase that added each subsystem; "Phase 4d" below marks smaller follow-ups that landed without their own plan file.
 
 ## Phase 2 features
 
@@ -86,6 +88,7 @@ All are `OAUTH2_`-prefixed (see `src/oauth2_server/config.py` for the full `Conf
 | `OAUTH2_DYNAMIC_REGISTRATION_INITIAL_ACCESS_TOKEN` | unset | When set, `POST /connect/register` requires `Authorization: Bearer <token>` (RFC 7591 §3). A caller presenting it may also register `client_credentials`, token-exchange and jwt-bearer clients. |
 | `OAUTH2_DYNAMIC_REGISTRATION_ANONYMOUS` | `false` | Explicit opt-in for registration without an initial access token. With neither this nor a token configured, an enabled endpoint answers `403`. Anonymous callers may only register `authorization_code`, `refresh_token` and device-code clients. |
 | `OAUTH2_SELF_REGISTRATION_SCOPES` | `openid profile email offline_access read` | Space- or comma-separated scopes a registering client may request. Empty permits none; `admin` is never accepted. |
+| `OAUTH2_REQUIRED_FRONT_DOOR_ID` | unset | Azure Front Door profile id (`frontDoorId`). When set, every request except `/health` and `/ready` (ACA probes) must carry `X-Azure-FDID` equal to this value (constant-time compare) or gets `403`, so the origin's default FQDN can't bypass Front Door. Unset = no check. The id is not a secret; pair with Front Door's own origin config. |
 
 Registration metadata outside these allow-lists (grant types, `response_types` other than `code` / `code id_token`, scopes) is rejected with `400 invalid_client_metadata` rather than dropped. Deployments that previously registered privileged grants or scopes anonymously must now configure an initial access token or adjust the scope allow-list.
 
@@ -543,7 +546,8 @@ earlier phases deliberately left open:
   a key the REQUESTING CLIENT can verify (security over parity): the keyset's current RS256 key
   with its `kid` whenever the keyset has one — regardless of `id_token_alg`, since that key is
   published in JWKS — else HS256 under that client's own `client_secret` (OIDC Core §10.1), never
-  the server's `jwt_secret`. A public client with no RS256 key available gets `invalid_request`
+  the server's `jwt_secret`. If no RS256 key is available and the caller has no client secret
+  to derive HS256 from (public client, empty keyset), the request fails with `invalid_request`
   400 instead of a silent downgrade to unauthenticated JSON. Discovery advertises
   `introspection_signing_alg_values_supported` (RFC 9701 §7): `["RS256", "HS256"]` when the
   keyset holds an RS256 key, else `["HS256"]`.
@@ -734,6 +738,12 @@ input-validation gaps the Phase 3b/4a/4b backlogs recorded:
   revocation; refreshing with NO `resource` carries the old `aud` forward instead of widening it
   back to `[client_id]` (divergence 60). Opaque access tokens carry no readable `aud`, so they
   keep the previous pass-through behavior.
+- **Atomic refresh rotation** — consuming a refresh token is a single conditional storage
+  transition (`claim_refresh_token`, SQL and Mongo). When concurrent requests present the same
+  refresh token, exactly one receives `200`; the others get `400 invalid_grant` and the token
+  family is revoked (RFC 9700 §4.14.2). The successor is persisted before the old token is
+  claimed, so a loser's family revocation always covers the winner's successor. Requests rejected by validation (scope, `resource`,
+  DPoP) do not consume the token.
 
 ### New environment variables (Phase 4c)
 
@@ -784,17 +794,42 @@ assertion, so the thumbprint header is free to carry the token's binding.
 
 Access/refresh tokens, authorization and device codes and registration access tokens are stored as domain-separated SHA-256 digests; client secrets as Argon2id verifiers, with sealed (AES-256-GCM) key material kept only for the HMAC uses (`client_secret_jwt`, HS256 JAR/introspection). Existing databases must be converted by the operator with `python -m oauth2_server.cutover` — never at startup. See `docs/credential-cutover.md` for the procedure, rotation, already-issued JWT behaviour and rollback.
 
+## Crypto: current key strength and roadmap
+
+Current behaviour: signing keys are HS256 (`OAUTH2_JWT_SECRET`) or RS256, and
+new RSA keys generated by the key set are **2048-bit**
+(`src/oauth2_server/keys.py`, `key_size=2048`). Only `RS256` and `HS256` are
+accepted algorithms.
+
+Roadmap: key strength — the program plan (epics `C-09`, `C-ALG`, `R-ALG`,
+`R-PQ` in the `oauth2-parity` program) moves newly generated RSA keys to
+**RSA-3072+** by default, adds `RS384`/`PS384`/`ES384` alongside the current
+algorithms, and later ML-DSA (post-quantum) signing keys with `kty: AKP`
+JWKS publishing. None of that is implemented here yet.
+
 ## Running
 
+There is no checked-in `.env.example` here; export the environment (or use a
+local `.env` your shell loads) before starting:
+
 ```bash
-OAUTH2_JWT_SECRET=<32+ char secret> uv run python -m oauth2_server
+export OAUTH2_JWT_SECRET=$(openssl rand -hex 32)   # >= 32 chars
+uv sync                                            # installs deps from uv.lock
+uv run python -m oauth2_server
 ```
 
 Tuned via `src/oauth2_server/__main__.py`: uvicorn with `loop="uvloop"`,
 `http="httptools"`, and a single worker process. The worker is spawned from the
 `oauth2_server.app:build` factory (`uvicorn.run(..., factory=True)`), which
-builds its own `Config`/`SqlStorage` from `OAUTH2_*` env vars and runs the
-(idempotent, backfill-aware) migration runner on startup.
+builds its own `Config` and storage (`create_storage`, SQL by default) from
+`OAUTH2_*` env vars and runs the (idempotent, backfill-aware) migration runner on startup.
+
+Interactive docs: FastAPI's built-in Swagger UI and OpenAPI schema are served at
+`/docs`, `/redoc` and `/openapi.json` (the Rust server uses `/swagger-ui`).
+
+OpenTelemetry tracing is optional: install the `otel` extra and set
+`OTEL_EXPORTER_OTLP_ENDPOINT` (see `src/oauth2_server/telemetry.py`); without
+both, telemetry is a no-op.
 
 The server is single-worker by default. Replay guards (client-assertion `jti`,
 DPoP), the PAR store, the device-poll tracker and the rate limiters keep their

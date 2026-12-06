@@ -36,7 +36,7 @@ import jwt
 from oauth2_server.models import Token
 from oauth2_server.services.dpop import jwk_thumbprint
 from tests.conftest import build_client_app
-from tests.helpers import make_dpop_proof, post_token, seed_client
+from tests.helpers import generate_dpop_key, make_dpop_proof, post_token, seed_client
 
 EXCHANGE_URN = "urn:ietf:params:oauth:grant-type:token-exchange"
 ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
@@ -400,13 +400,14 @@ async def _exchange(client_app, subject_token: str, **extra):
     )
 
 
-async def _exchange_with_proof(client_app, subject_token: str, proof: str):
+async def _exchange_with_proof(client_app, subject_token: str, proof: str, **extra):
     return await post_token(
         client_app,
         {
             "grant_type": EXCHANGE_URN,
             "subject_token": subject_token,
             "subject_token_type": ACCESS_TOKEN_TYPE,
+            **extra,
         },
         basic_auth=_basic("tx_client", "tx_secret"),
         headers={"DPoP": proof},
@@ -550,3 +551,53 @@ async def test_reexchange_of_own_exchanged_token(client_app):
     assert first.status_code == 200, first.text
     second = await _exchange(client_app, first.json()["access_token"])
     assert second.status_code == 200, second.text
+
+
+async def test_exchange_reads_cnf_and_audience_from_stored_token_record(client_app):
+    """Sender binding and audience come from the stored Token record.
+
+    The subject token here is an opaque literal, so no claim can be recovered
+    from the presented string. The issuer must use the resolved storage row's
+    `cnf` and `audience` fields instead, keeping a DPoP-bound subject bound and
+    bounding the exchanged token to the recorded audience.
+    """
+    await _seed_exchange_client(client_app)
+    key = generate_dpop_key()
+    proof, pub_jwk = make_dpop_proof(TOKEN_URL, "POST", key)
+    jkt = jwk_thumbprint(pub_jwk)
+    opaque_subject = "opaque-subject-token-with-record-metadata"
+
+    token = Token(
+        id=uuid.uuid4().hex,
+        access_token=opaque_subject,
+        token_type="Bearer",
+        expires_in=3600,
+        scope="read",
+        client_id="tx_client",
+        created_at=datetime.now(UTC),
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        cnf=json.dumps({"jkt": jkt}),
+        audience=json.dumps(["https://api.example.test"]),
+    )
+    await client_app.storage.save_token(token)
+
+    # Matching proof succeeds and the exchanged token keeps the bound key.
+    ok = await _exchange_with_proof(client_app, opaque_subject, proof)
+    assert ok.status_code == 200, ok.text
+    claims = jwt.decode(ok.json()["access_token"], options={"verify_signature": False})
+    assert claims["cnf"]["jkt"] == jkt
+
+    # The recorded audience, not the opaque string, gates the resource.
+    # Each request gets a fresh jti/nonce, but the same key stays bound.
+    def fresh_proof():
+        return make_dpop_proof(TOKEN_URL, "POST", key)[0]
+
+    allowed = await _exchange_with_proof(
+        client_app, opaque_subject, fresh_proof(), resource="https://api.example.test"
+    )
+    assert allowed.status_code == 200, allowed.text
+    denied = await _exchange_with_proof(
+        client_app, opaque_subject, fresh_proof(), resource="https://evil.example.test"
+    )
+    assert denied.status_code == 400, denied.text
+    assert denied.json()["error"] == "invalid_target"

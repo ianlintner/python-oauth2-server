@@ -252,6 +252,38 @@ def _salvage_old_aud(old_token: Token) -> list[str] | None:
     return None
 
 
+def _salvage_subject_cnf(subject: Token, presented: str) -> dict | None:
+    """Sender constraint of a token-exchange subject token.
+
+    `Token.cnf` is authoritative on rows issued with the dedicated column.
+    Legacy rows predating it may still be presented as a JWT; decode the
+    *presented* value (never the stored digest) in that case only. The stored
+    access token is a digest under current hashing-at-rest semantics and can
+    never be decoded.
+    """
+    recorded = _salvage_old_cnf(subject)
+    if recorded is not None or subject.cnf:
+        return recorded
+    found = decode_unverified_claims(presented).get("cnf")
+    return found if isinstance(found, dict) else None
+
+
+def _salvage_subject_aud(subject: Token, presented: str) -> list[str] | None:
+    """Audience of a token-exchange subject token.
+
+    Same record-first / legacy-presented-JWT fallback as `_salvage_subject_cnf`.
+    """
+    recorded = _salvage_old_aud(subject)
+    if recorded is not None or subject.audience:
+        return recorded
+    aud = decode_unverified_claims(presented).get("aud")
+    if isinstance(aud, str):
+        return [aud]
+    if isinstance(aud, list) and aud and all(isinstance(entry, str) for entry in aud):
+        return list(aud)
+    return None
+
+
 def _with_dpop_nonce(
     response: ORJSONResponse,
     client: Client,
@@ -751,13 +783,20 @@ async def token(request: Request) -> ORJSONResponse:
             return oauth_error("invalid_grant", "refresh token is no longer valid")
 
         family = old_token.token_family or uuid.uuid4().hex
-        await storage.revoke_token_by_id(old_token.id)
-
         # RFC 9396 details are DROPPED on refresh (Rust parity,
         # research-rar-token-exchange.md `endpoints`: "authorization_details:
         # None on the rotated token") — unlike `cnf` above, there is no
         # carry-over from the old access token's JWT claim; `authorization_details`
         # is deliberately left unset here.
+        #
+        # Ordering is load-bearing: the successor is persisted BEFORE the old
+        # token is claimed. A losing request revokes the family only after
+        # its claim returned 0, i.e. after the winner's claim succeeded, and
+        # the winner's claim happens after its successor row exists. So the
+        # family revocation always covers the winner's successor — there is
+        # no window where a revoke finishes first and a valid successor is
+        # saved afterwards. A loser's own (never returned) successor sits in
+        # the same family and is revoked with it.
         token_response = await TokenService(storage, config, keyset).issue(
             client,
             old_token.user_id,
@@ -768,6 +807,14 @@ async def token(request: Request) -> ORJSONResponse:
             resource=resource,
             audience=carried_audience,
         )
+
+        # Atomic claim: exactly one concurrent request can transition the
+        # row to revoked (this also revokes the paired access token). A
+        # loser presented an already-consumed token: revoke the family
+        # (including the successor it just persisted).
+        if await storage.claim_refresh_token(refresh_token_value) == 0:
+            await storage.revoke_token_family(family)
+            return oauth_error("invalid_grant", "refresh token has been revoked")
         request.app.state.metrics.oauth_token_issued_total.inc()
         emit_event(
             event_bus,
@@ -995,7 +1042,7 @@ async def token(request: Request) -> ORJSONResponse:
 
         # Sender constraint: a bound subject token stays bound, and the
         # caller must prove possession of the same key / certificate.
-        subject_cnf = _salvage_old_cnf(subject_token)
+        subject_cnf = _salvage_subject_cnf(subject_row, str(subject_token))
         issue_cnf = cnf
         if subject_cnf:
             bound_jkt = subject_cnf.get("jkt")
@@ -1035,7 +1082,7 @@ async def token(request: Request) -> ORJSONResponse:
             resource = validate_resource_for_client(client, config, form.get("resource"))
         except OAuthError as exc:
             return oauth_error(exc.error, exc.description, exc.status)
-        subject_audience = _salvage_old_aud(subject_token)
+        subject_audience = _salvage_subject_aud(subject_row, str(subject_token))
         carried_audience: list[str] | None = None
         if resource is not None:
             if subject_audience is None or resource not in subject_audience:
