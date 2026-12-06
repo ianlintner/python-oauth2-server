@@ -572,7 +572,10 @@ async def test_vector_r_jar_private_key_jwt_jwks_cache(client_app):
         assert "code" in query
         assert query["state"] == [state]
 
-    assert fetches == ["https://keys.example/jwks"]
+    # The URL is pinned to the validated address before the request, so only
+    # the path and count are stable here (the Host header carries the name).
+    assert len(fetches) == 1
+    assert fetches[0].endswith("/jwks")
 
 
 async def test_jar_rs256_inline_jwks_beats_jwks_uri(client_app):

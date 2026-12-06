@@ -33,6 +33,10 @@ import httpx
 
 from oauth2_server.errors import OAuthError
 from oauth2_server.models import Client
+from oauth2_server.services.outbound import (
+    OutboundTargetError,
+    get_from_public_https_target,
+)
 
 # TTL used when the JWKS endpoint advertises no usable `Cache-Control:
 # max-age`. Like every other value it is clamped below, so it must stay
@@ -49,6 +53,10 @@ MAX_TTL_SECS = 86_400
 # client is built for back-channel logout POSTs (app.py) and its timeout is
 # not this module's to assume.
 JWKS_FETCH_TIMEOUT_SECS = 10
+# Upper bound on a JWKS response body. A document with a handful of RSA keys
+# is far smaller; 256 KiB leaves generous headroom while keeping an
+# untrusted endpoint from making the server buffer an arbitrary amount.
+MAX_JWKS_BYTES = 256 * 1024
 
 _MAX_AGE_PREFIX = "max-age="
 
@@ -97,31 +105,87 @@ class JwksCache:
         self._entries[url] = (document, time.monotonic() + ttl)
         return document
 
+    def invalidate(self, url: str) -> None:
+        """Drop the cached document for `url`, if any.
+
+        Entries are keyed by URL and may be shared by several clients, so
+        invalidation is per URL: another client using the same URL will
+        re-fetch too, which is harmless.
+        """
+        self._entries.pop(url, None)
+
+    def invalidate_for_client(self, client: Client) -> None:
+        """Drop the cached document for a client's registered `jwks_uri`."""
+        uri = (client.jwks_uri or "").strip()
+        if uri:
+            self.invalidate(uri)
+
     async def _fetch_from_url(self, url: str) -> tuple[dict, int]:
         """Fetch and validate the JWKS at `url`.
+
+        The URL is resolved immediately before connecting, any resolved
+        address outside the public unicast range is refused, and the
+        connection is pinned to the address that was checked (so a
+        name that changes answer cannot redirect the request). Redirects
+        are not followed, and the body is capped at `MAX_JWKS_BYTES`.
 
         Every failure raises `invalid_client` with a fixed, detail-free
         description; the URL, status and exception text go to the log
         instead (module docstring).
         """
         try:
-            response = await self._http_client.get(
+            response = await get_from_public_https_target(
+                self._http_client,
                 url,
                 headers={"Accept": "application/json"},
                 timeout=JWKS_FETCH_TIMEOUT_SECS,
             )
-        except httpx.HTTPError as exc:
+        except (OutboundTargetError, httpx.HTTPError) as exc:
             logger.warning("failed to fetch jwks_uri %s: %s", url, exc)
             raise OAuthError("invalid_client", _FETCH_FAILED_MESSAGE) from exc
 
+        # The helper disables redirects, but be defensive: a 3xx must never
+        # be parsed as a document, and the redirect target is unchecked.
+        if 300 <= response.status_code < 400:
+            logger.warning("jwks_uri %s returned a redirect", url)
+            raise OAuthError("invalid_client", _FETCH_FAILED_MESSAGE)
         if not response.is_success:
             logger.warning("jwks_uri %s returned HTTP %s", url, response.status_code)
             raise OAuthError("invalid_client", _FETCH_FAILED_MESSAGE)
 
+        # A lying Content-Length is refused before any body is read; a
+        # chunked response is bounded by the streamed read below.
+        declared = response.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > MAX_JWKS_BYTES:
+                    logger.warning("jwks_uri %s declared an oversized body", url)
+                    raise OAuthError("invalid_client", _INVALID_DOCUMENT_MESSAGE)
+            except ValueError:
+                logger.warning("jwks_uri %s declared a malformed content-length", url)
+                raise OAuthError("invalid_client", _INVALID_DOCUMENT_MESSAGE)
+
         ttl = parse_cache_control_max_age(response.headers)
 
+        # `response.text` buffers the whole body, so read the stream in
+        # bounded chunks instead. One extra byte over the cap means the
+        # document is oversized, even when the endpoint understated its
+        # Content-Length.
+        chunks: list[bytes] = []
+        total = 0
         try:
-            document = json.loads(response.text)
+            async for chunk in response.aiter_bytes(chunk_size=8192):
+                total += len(chunk)
+                if total > MAX_JWKS_BYTES:
+                    logger.warning("jwks_uri %s returned an oversized body", url)
+                    raise OAuthError("invalid_client", _INVALID_DOCUMENT_MESSAGE)
+                chunks.append(chunk)
+        except httpx.HTTPError as exc:
+            logger.warning("failed to read jwks_uri %s: %s", url, exc)
+            raise OAuthError("invalid_client", _FETCH_FAILED_MESSAGE) from exc
+
+        try:
+            document = json.loads(b"".join(chunks))
         except ValueError as exc:
             logger.warning("jwks_uri %s returned invalid JSON: %s", url, exc)
             raise OAuthError("invalid_client", _INVALID_DOCUMENT_MESSAGE) from exc
