@@ -1,7 +1,16 @@
-# Phase 2 Backlog — from Phase 1 reviews
+# Phase 2 Backlog — running port ledger (Phases 2 through 4d)
+
+Living backlog for the Python port. It started as the Phase 2 review backlog and
+now also carries the "Accepted divergences" list (the Rust-vs-Python differences
+kept on purpose), the Phase 3c/3d gap notes and the **Phase 4 roadmap** — check
+it before treating a behaviour difference from Rust as a bug.
 
 Accumulated findings from per-task and final whole-branch reviews (Phase 1, branch port/phase-1).
 None are merge-blocking; ordered by priority.
+
+> Historical note: the `port/phase-*` and `claude/...` branch names and
+> `.superpowers/sdd/progress.md` paths below are from how the phases were built;
+> that ledger is not checked in, and all merged work is on `main`.
 
 Phase 2 (branch `port/phase-2`, plan `docs/plans/2026-07-19-python-oauth2-port-phase-2.md`) closed
 items 1–11 below across Tasks 1–14; see `.superpowers/sdd/progress.md` for the full per-task ledger.
