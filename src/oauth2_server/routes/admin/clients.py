@@ -266,6 +266,20 @@ async def _best_effort_revoke_by_client(storage, client_id: str) -> None:
         logger.warning("failed to revoke tokens for client_id=%s", client_id, exc_info=True)
 
 
+def _invalidate_jwks_cache(request: Request, *clients: Client) -> None:
+    """Drop cached JWKS documents for the given clients' `jwks_uri` values.
+
+    The cache is per-process; there is nothing to distribute. A missing
+    `jwks_cache` on `app.state` is tolerated for tests and deployments that
+    do not enable remote JWKS.
+    """
+    cache = getattr(request.app.state, "jwks_cache", None)
+    if cache is None:
+        return
+    for client in clients:
+        cache.invalidate_for_client(client)
+
+
 @router.get("/clients")
 async def list_clients(
     request: Request,
@@ -512,6 +526,10 @@ async def update_client(
     updated = client.model_copy(update={**updates, "updated_at": now})
     await storage.update_client(updated)
 
+    # A changed URL, inline jwks, auth method or enabled flag changes which
+    # keys may be used: drop the old and new URLs from the cache.
+    _invalidate_jwks_cache(request, client, updated)
+
     if updates.get("enabled") is False:
         await _best_effort_revoke_by_client(storage, client.client_id)
 
@@ -548,6 +566,7 @@ async def delete_client(
     # client row is kept, so live tokens are never left behind a vanished client.
     revoked_tokens = await storage.revoke_tokens_by_client_id(client.client_id)
     await storage.delete_client(client.client_id)
+    _invalidate_jwks_cache(request, client)
 
     # Deliberate divergence from Rust (which forgot to audit this handler):
     # client.delete IS audited here.
@@ -586,6 +605,7 @@ async def set_client_enabled(
     enabled = body["enabled"]
 
     await storage.set_client_enabled(client.client_id, enabled)
+    _invalidate_jwks_cache(request, client)
     if not enabled:
         await _best_effort_revoke_by_client(storage, client.client_id)
 

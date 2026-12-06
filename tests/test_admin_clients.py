@@ -938,6 +938,38 @@ def test_is_valid_redirect_uri_allows_http_loopback_only():
     assert not is_valid_redirect_uri("https://app.example.com/cb#frag")
 
 
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://10.0.0.5/jwks",
+        "https://172.16.1.1/jwks",
+        "https://192.168.1.1/jwks",
+        "https://100.64.0.1/jwks",
+        "https://[fc00::1]/jwks",
+        "https://[::ffff:10.0.0.5]/jwks",
+        "https://2130706433/jwks",
+        "https://0x7f000001/jwks",
+    ],
+)
+def test_is_valid_jwks_uri_rejects_private_literals(uri):
+    from oauth2_server.services.clients import is_valid_jwks_uri
+
+    assert is_valid_jwks_uri(uri) is False
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://8.8.8.8/jwks",
+        "https://auth.example.com/jwks",
+    ],
+)
+def test_is_valid_jwks_uri_still_accepts_public_literals_and_names(uri):
+    from oauth2_server.services.clients import is_valid_jwks_uri
+
+    assert is_valid_jwks_uri(uri) is True
+
+
 async def test_admin_create_rejects_non_http_redirect_uri():
     async with build_client_app() as client:
         await _login(client)
