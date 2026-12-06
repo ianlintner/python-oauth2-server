@@ -147,6 +147,9 @@ class Config(BaseSettings):
     # `trust_proxy_headers` on, the headers are honored from any peer. When
     # non-empty, they are honored only from a TCP peer inside one of the ranges.
     trusted_proxy_cidrs: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Env `OAUTH2_REQUIRED_FRONT_DOOR_ID`. When set, requests (except /health,
+    # /ready) must carry a matching `X-Azure-FDID` header or get 403.
+    required_front_door_id: str | None = None
     resilience_enabled: bool = False
     resilience_max_concurrent: int = 1000
     resilience_cb_failure_threshold: int = 5
