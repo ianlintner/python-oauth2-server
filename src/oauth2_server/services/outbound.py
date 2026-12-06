@@ -126,23 +126,27 @@ async def post_to_public_https_target(
     )
 
 
-async def get_from_public_https_target(
+async def stream_from_public_https_target(
     http_client: httpx.AsyncClient,
     url: str,
     *,
     headers: dict[str, str] | None = None,
     timeout: float | None = None,
-) -> httpx.Response:
-    """GET an `https` URL whose every resolved address is public.
+):
+    """Open a streaming GET to an `https` URL whose every resolved address
+    is public.
 
     Mirrors `post_to_public_https_target`: resolve-then-pin, original Host
     header and TLS server name, redirects explicitly off, connection close
     so a pinned-IP connection cannot be reused for a different hostname.
+    No body is read until the caller enters the returned context manager,
+    so the caller can enforce a size cap before anything is buffered.
     Raises `OutboundTargetError` when the URL is not https, has no host, or
     any resolved address is non-public.
     """
     pinned_url, pinned_headers, sni_host = await _pinned_url(http_client, url)
-    return await http_client.get(
+    return http_client.stream(
+        "GET",
         pinned_url,
         headers={**(headers or {}), **pinned_headers},
         extensions={"sni_hostname": sni_host},

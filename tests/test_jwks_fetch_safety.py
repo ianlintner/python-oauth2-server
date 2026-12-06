@@ -16,6 +16,7 @@ import pytest
 
 from oauth2_server.errors import OAuthError
 from oauth2_server.services.jwks_cache import (
+    MAX_JWKS_BYTES,
     JwksCache,
     _FETCH_FAILED_MESSAGE,
     _INVALID_DOCUMENT_MESSAGE,
@@ -60,12 +61,24 @@ async def test_jwks_fetch_rejects_name_resolving_to_private_address(monkeypatch)
 
 
 async def test_jwks_fetch_caps_response_size():
-    """A body over the cap is treated as an invalid document and nothing is
-    cached."""
-    huge = "x" * (5 * 1024 * 1024)
+    """An oversized body is rejected after a bounded read, not after the
+    whole body has been buffered by the HTTP client."""
+    read = [0]
+
+    class CountingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            # Many small chunks: with a real streaming read the loop stops
+            # just past the cap, so only a bounded number are delivered.
+            for _ in range(5 * 1024):
+                read[0] += 1024
+                yield b"x" * 1024
+
+        async def aclose(self):
+            return
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=huge)
+        # No Content-Length: the streaming cap is the only defence.
+        return httpx.Response(200, stream=CountingStream())
 
     cache = _cache(handler)
     with pytest.raises(OAuthError) as exc:
@@ -73,6 +86,7 @@ async def test_jwks_fetch_caps_response_size():
     assert exc.value.error == "invalid_client"
     assert exc.value.description == _INVALID_DOCUMENT_MESSAGE
     assert cache._entries == {}
+    assert read[0] <= MAX_JWKS_BYTES + 8192
 
 
 async def test_jwks_fetch_does_not_follow_redirects():
