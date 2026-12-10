@@ -312,7 +312,7 @@ async def test_apply_seeds_clients_users_and_keys():
     assert [k.kid for k in applied.signing_keys] == ["seed-rs", "seed-hs"]
     assert keyset.current_for_alg("RS256").kid == "seed-rs"
     assert keyset.current_for_alg("HS256").kid == "seed-hs"
-    assert applied.readiness() == {
+    assert applied.readiness(keyset) == {
         "seed_applied": True,
         "clients": 2,
         "users": 1,
@@ -413,12 +413,12 @@ async def test_build_in_conformance_mode_applies_the_seed_before_ready(conforman
         assert ready.status_code == 200
         body = ready.json()
         assert body["status"] == "ready"
-        assert body["conformance"] == {
-            "seed_applied": True,
-            "clients": 2,
-            "users": 1,
-            "signing_key_ids": ["seed-rs"],
-        }
+        # Active signing key ids: the always-present HS256 default plus the
+        # seeded RS256 key (both are active; rotation only expires same-alg keys).
+        assert body["conformance"]["signing_key_ids"] == ["hs256-initial", "seed-rs"]
+        assert body["conformance"]["clients"] == 2
+        assert body["conformance"]["users"] == 1
+        assert body["conformance"]["seed_applied"] is True
         # Counts and key ids only — never credentials or key material.
         assert "test-only" not in ready.text
         assert "PRIVATE" not in ready.text
@@ -427,6 +427,31 @@ async def test_build_in_conformance_mode_applies_the_seed_before_ready(conforman
         assert discovery["issuer"] == "http://localhost:8080"
         jwks = (await client.get("/.well-known/jwks.json")).json()
         assert [k["kid"] for k in jwks["keys"] if k.get("kty") == "RSA"] == ["seed-rs"]
+
+
+async def test_ready_reports_active_key_ids_with_no_seeded_keys(monkeypatch, tmp_path):
+    """The contract's example seed has no signingKeys, but /ready must still
+    report the server's active signing key ids (OPS-3.2-ready-conformance-detail).
+    """
+    path = tmp_path / "seed.yaml"
+    # No `signingKeys:` section — exactly the contract's examples/seed.yaml shape.
+    path.write_text(VALID, encoding="utf-8")
+    monkeypatch.setenv("OAUTH2_JWT_SECRET", SECRET)
+    monkeypatch.setenv("OAUTH2_CONFORMANCE_MODE", "1")
+    monkeypatch.setenv("OAUTH2_CONFORMANCE_SEED", str(path))
+    monkeypatch.setenv("OAUTH2_ENV", "test")
+    monkeypatch.delenv("OAUTH2_DATABASE_URL", raising=False)
+    app = build()
+    async with app.router.lifespan_context(app), await _started_client(app) as client:
+        body = (await client.get("/ready")).json()
+        conformance = body["conformance"]
+        assert [k.kid for k in app.state.keyset.active_keys()] == conformance["signing_key_ids"]
+        assert conformance["signing_key_ids"], "active signing key ids must be reported"
+        assert "hs256-initial" in conformance["signing_key_ids"]
+        # Ids only, never key material.
+        ready_text = (await client.get("/ready")).text
+        assert "PRIVATE" not in ready_text
+        assert SECRET not in ready_text
 
 
 async def test_non_interactive_login_then_authorize_issues_a_code(conformance_env):

@@ -99,6 +99,8 @@ Item 12 was explicitly deferred to Phase 3 from the start (see the Phase 2 plan'
 > `resource`/`hardening`/`fapi2` profiles are requirements-only (no stable scenarios) and stay
 > unclaimed.
 
+> **Conformance reconciliation (v0.6 operations, contract c10e6d1, 2026-12-10):** the 15 `stable` operations scenarios all pass against this port (after the `/ready` active-signing-key-id fix) and are claimed in CI. Of the divergences below, none is asserted by a claimed stable scenario at this pin: the DPoP/token/authorize/claims divergences (items 14, 20, 21, 32–66) are in profiles whose stable scenarios pass unchanged, and the `operations` stable scenarios only assert the documented health/readiness/metrics/social-login-security behavior (which this port satisfies or deliberately strengthens). The 12 `operations` drafts are deferred by the runner, not deviations: 9 persistence scenarios (shared durable store / restart / multi-instance — uncut, epic R-06), `ready-503-when-storage-unhealthy` (storage-fault capability, R-06 ticket 2), `callback-success-with-mock-idp` (configurable provider base URLs, R-06 ticket 3), and `post-login-redirect-validated` (contract owner decision). No `conformance.yaml` `deviations` entry is added.
+
 From Phase 1:
 - DCR rejection error is `invalid_client_metadata` (RFC 7591 §3.2.2) where the Rust admin handler uses
   `invalid_request` — noted in tests/test_rfc_compliance.py docstring.
