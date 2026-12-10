@@ -599,14 +599,21 @@ class Applied:
     users: int
     signing_keys: list[SigningKey]
 
-    def readiness(self) -> dict:
-        """Public readiness detail: counts and key ids, never credentials or
-        key material."""
+    def readiness(self, keyset: KeySet) -> dict:
+        """Public readiness detail: counts and the *active* signing key ids,
+        never credentials or key material.
+
+        The ids come from `keyset.active_keys()`, not `self.signing_keys`:
+        the contract's example seed carries no `signingKeys`, so the server's
+        active key (seeded at startup, e.g. `hs256-initial`) is what is actually
+        signing tokens. Reporting only seed-provisioned ids would yield `[]`
+        there (OPS-3.2-ready-conformance-detail). Ids only — no key bytes.
+        """
         return {
             "seed_applied": True,
             "clients": self.clients,
             "users": self.users,
-            "signing_key_ids": [k.kid for k in self.signing_keys],
+            "signing_key_ids": [k.kid for k in keyset.active_keys()],
         }
 
 

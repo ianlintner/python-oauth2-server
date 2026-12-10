@@ -149,6 +149,7 @@ def test_the_checked_in_manifest_is_valid():
         "oidc-basic",
         "extended-grants",
         "sender-constrained",
+        "operations",
     ]
-    assert manifest["contract"] == "b7620924068f32c8800cb23c8d47b6c1b2b6c583"
+    assert manifest["contract"] == "c10e6d15c9d3f5fd666d847365a3d97c7cb0c463"
     assert manifest["deviations"] == []

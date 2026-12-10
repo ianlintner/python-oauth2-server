@@ -332,7 +332,7 @@ def build() -> FastAPI:
             applied = await apply_seed(
                 conformance_seed, storage, app.state.keyset, seal_master=config.jwt_secret
             )
-            app.state.conformance = applied.readiness()
+            app.state.conformance = applied.readiness(app.state.keyset)
             app.state.consent_auto_approve = {
                 u.username: frozenset(u.auto_approve_clients or []) for u in conformance_seed.users
             }

@@ -874,9 +874,16 @@ ordinary `POST /auth/login` form + `GET /oauth/authorize` non-interactively
 (the seeded user's `auto_approve_clients` skip the consent step; any other client
 gets the normal consent page), provisions
 fresh key material under each seeded `kid` (never from the seed), and adds a
-`conformance` object (seed_applied, counts, signing key ids — never
-credentials) to `GET /ready`. `conformance.yaml` pins the claimed contract
-version and `core` profile.
+`conformance` object (seed_applied, counts, the server's **active** signing key
+ids — never credentials or key material) to `GET /ready`. The ids come from the
+live keyset, so a seed without `signingKeys` still reports the active default
+key, as the contract's example seed does. `conformance.yaml` pins the claimed
+contract commit and the profiles claimed in CI: `core`, `token-lifecycle`,
+`oidc-basic`, `extended-grants`, `sender-constrained` and `operations`. The
+`operations` metrics scenarios read their portable Prometheus family names from
+`conformance/sut-config.operations.yaml`, passed to the runner with `--sut-config`.
+The operations drafts (persistence, storage-fault, mock-IdP callbacks) remain
+deferred; see the epic and the card for the follow-up capability work.
 
 It fails closed: startup aborts (before any storage is opened) on an
 ambiguous switch value, a missing/unreadable/invalid seed, a
