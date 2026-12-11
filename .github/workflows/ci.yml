@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # `release-pr.yml` dispatches CI on the GITHUB_TOKEN-created release branch:
+  # PR events from GITHUB_TOKEN do not start workflows, so this event gives the
+  # required checks (gate/db-tests/conformance) a run on the exact PR head.
+  # See .github/workflows/release-pr.yml and README "Releases".
+  workflow_dispatch:
 
 permissions:
   contents: read
