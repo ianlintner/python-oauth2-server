@@ -61,9 +61,11 @@ def bump(tmp_path: Path):
     lock_text = "".join(lines)
     # Realistic dependency line pinned at the same version string as the
     # project, to exercise the index-based lock guard's actual error path.
-    lock_text = lock_text.replace(
-        'name = "annotated-types"\nversion = "0.7.0"',
-        f'name = "annotated-types"\nversion = "{BASELINE}"',
+    # Injected explicitly so the fixture stays valid when the min-deps CI
+    # job re-resolves uv.lock at lowest-direct versions.
+    lock_text += (
+        '\n[[package]]\nname = "baseline-pinned-dep"\n'
+        f'version = "{BASELINE}"\nsource = {{ registry = "https://pypi.org/simple" }}\n'
     )
     (root / "uv.lock").write_text(lock_text)
 
