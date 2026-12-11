@@ -30,7 +30,9 @@ def gate():
     return verify_gate
 
 
-def check_runs(names_success=REQUIRED_CHECKS, *, failing=(), other_sha=(), extra=()):
+def check_runs(
+    names_success=REQUIRED_CHECKS, *, failing=(), other_sha=(), extra=(), completion_ids=()
+):
     """Build a paginated-shaped check-runs payload.
 
     ``names_success`` are successful checks on ``SHA``. ``failing`` are checks
@@ -39,9 +41,16 @@ def check_runs(names_success=REQUIRED_CHECKS, *, failing=(), other_sha=(), extra
     ``extra`` are unrelated successful checks on the exact SHA.
     """
     items = []
-    for name in names_success:
+    for index, name in enumerate(names_success):
         items.append(
-            {"name": name, "status": "completed", "conclusion": "success", "head_sha": SHA}
+            {
+                "name": name,
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": SHA,
+                "id": completion_ids[index] if completion_ids else index + 1,
+                "completed_at": f"2026-12-11T05:00:{index:02d}Z",
+            }
         )
     for name in failing:
         items.append(
@@ -112,14 +121,50 @@ def test_missing_required_check_fails(gate, files):
 
 def test_failed_check_fails(gate, files):
     runs = check_runs(names_success=("gate",), failing=("db-tests", "conformance"))
-    with pytest.raises(gate.VerifyError, match="db-tests.*conformance|conformance"):
+    with pytest.raises(gate.VerifyError) as excinfo:
         verify(gate, files, runs=runs)
+    assert "db-tests" in str(excinfo.value)
+    assert "conformance" in str(excinfo.value)
 
 
 def test_success_on_other_sha_does_not_count(gate, files):
     runs = check_runs(names_success=("gate",), other_sha=("db-tests", "conformance"))
     with pytest.raises(gate.VerifyError, match="db-tests|conformance"):
         verify(gate, files, runs=runs)
+
+
+def test_success_then_later_failure_on_same_sha_fails(gate, files):
+    """A stale success must never authorize a release after a re-run fails."""
+    runs = check_runs(names_success=REQUIRED_CHECKS)
+    runs["check_runs"].append(
+        {
+            "name": "gate",
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": SHA,
+            "id": 999,
+            "completed_at": "2026-12-11T06:00:00Z",
+        }
+    )
+    with pytest.raises(gate.VerifyError, match="gate"):
+        verify(gate, files, runs=runs)
+
+
+def test_latest_run_per_name_wins(gate, files):
+    """A later green re-run clears an earlier failure on the same SHA."""
+    runs = check_runs(names_success=REQUIRED_CHECKS)
+    runs["check_runs"].append(
+        {
+            "name": "gate",
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": SHA,
+            "id": 10,
+            "completed_at": "2026-12-11T04:00:00Z",
+        }
+    )
+    ctx = verify(gate, files, runs=runs)
+    assert ctx.tag == "v0.1.0"
 
 
 def test_pending_check_fails(gate, files):
@@ -196,7 +241,43 @@ def test_prerelease_version(gate, files):
     )
     ctx = verify(gate, files, version="0.1.0rc1")
     assert ctx.version == "0.1.0rc1"
+    assert ctx.prerelease is True
     assert "RC." in ctx.notes
+
+
+def test_final_version_is_not_prerelease(gate, files):
+    assert verify(gate, files).prerelease is False
+
+
+def test_prerelease_output_in_cli(tmp_path: Path, gate, files):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pyproject.toml").write_text('[project]\nversion = "0.1.0a1"\n')
+    (root / "src" / "oauth2_server").mkdir(parents=True)
+    (root / "src" / "oauth2_server" / "__init__.py").write_text('__version__ = "0.1.0a1"\n')
+    (root / "CHANGELOG.md").write_text("## [0.1.0a1]\n\n- alpha\n")
+    (root / "checks.json").write_text(json.dumps(check_runs()))
+    out = tmp_path / "out.txt"
+    rc = gate.main(
+        [
+            "--repo-root",
+            str(root),
+            "--version",
+            "0.1.0a1",
+            "--sha",
+            SHA,
+            "--check-runs",
+            str(root / "checks.json"),
+            "--ancestor",
+            "true",
+            "--github-output",
+            str(out),
+            "--notes-file",
+            str(tmp_path / "notes.md"),
+        ]
+    )
+    assert rc == 0
+    assert "prerelease=true" in out.read_text()
 
 
 def test_notes_include_artifacts_table(gate, files):

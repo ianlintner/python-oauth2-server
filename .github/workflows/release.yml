@@ -37,14 +37,20 @@ concurrency:
 jobs:
   verify:
     name: Verify release gates
+    # workflow_dispatch offers a ref picker; only the trusted default branch's
+    # workflow definition may publish. Required checks below report on push to
+    # main, so dispatching from a feature ref could never satisfy them anyway.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+      packages: read
     outputs:
       version: ${{ steps.gate.outputs.version }}
       tag: ${{ steps.gate.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
+      prerelease: ${{ steps.gate.outputs.prerelease }}
 
     steps:
       - name: Check out repository
@@ -84,7 +90,9 @@ jobs:
       # token is flagged as untrusted-code checkout. Instead we stay on the
       # trusted default branch and read files at the verified SHA with
       # `git show`, after `git merge-base --is-ancestor` proved that SHA is on
-      # main's first-parent history.
+      # main's reachable history (not only first-parent): an ancestor may be
+      # an intermediate PR-branch commit. Such a commit must still carry the
+      # successful required push checks, which the gate below verifies.
 
       - name: Extract release files at the exact SHA
         env:
@@ -152,8 +160,27 @@ jobs:
             echo
             echo "- Requested version: $INPUT_VERSION"
             echo "- Source SHA: $SOURCE_SHA"
-            echo "- Required checks: gate, db-tests, conformance (success on exact SHA)"
+            echo "- Required checks: gate, db-tests, conformance (latest completed run per name succeeded on exact SHA)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Docker Buildx for registry inspection
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Refuse to overwrite an existing versioned image tag (inspect)
+        env:
+          VERSION: ${{ steps.gate.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Image tags are immutable once published. A retry after a partial
+          # failure must not silently replace :X.Y.Z with a different digest.
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          if docker buildx imagetools inspect \
+              "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}" >/dev/null 2>&1; then
+            echo "::error::image tag :${VERSION} already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+          echo "Versioned image tag :${VERSION} is absent; safe to publish." >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Build and publish versioned image
@@ -256,7 +283,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Extract CHANGELOG at the verified SHA
         env:
@@ -305,13 +332,20 @@ jobs:
       - name: Create the GitHub Release (and its tag)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
+          args=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            # An rc/alpha/beta must never become the repo's "Latest" release.
+            args+=(--prerelease --latest=false)
+          fi
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$SHA" \
             --title "$TAG" \
-            --notes-file release-notes.md
+            --notes-file release-notes.md \
+            "${args[@]}"
 
       - name: Read back tag and release
         env:

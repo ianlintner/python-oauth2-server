@@ -52,6 +52,7 @@ class ReleaseContext:
     tag: str
     sha: str
     notes: str
+    prerelease: bool = False
 
 
 def normalize_version(raw: str) -> str:
@@ -65,6 +66,14 @@ def normalize_version(raw: str) -> str:
     if any(p.startswith("0") and len(p) > 1 for p in match.group("release").split(".")):
         raise VerifyError(f"invalid version {raw!r}: leading zeros in release numbers")
     return raw.strip().lstrip("v")
+
+
+def is_prerelease(version: str) -> bool:
+    """True for a canonical X.Y.Z[rcN|aN|bN] with a prerelease suffix."""
+    match = VERSION_RE.fullmatch(version)
+    if not match:
+        raise VerifyError(f"invalid canonical version {version!r}")
+    return bool(match.group("pre"))
 
 
 def _pyproject_version(text: str) -> str:
@@ -100,21 +109,41 @@ def _changelog_section(changelog: str, version: str) -> str:
     return body
 
 
+def _run_order(run: dict) -> tuple[str, int]:
+    """Order check runs by completion time, breaking ties by numeric id."""
+    completed = run.get("completed_at")
+    completed = completed if isinstance(completed, str) else ""
+    raw_id = run.get("id")
+    try:
+        run_id = int(raw_id)
+    except (TypeError, ValueError):
+        run_id = 0
+    return completed, run_id
+
+
 def _check_checks(check_runs: dict, sha: str) -> None:
     runs = check_runs.get("check_runs")
     if not isinstance(runs, list):
         raise VerifyError("check-runs payload has no check_runs list")
     # A check only counts when it is completed, successful AND bound to the
     # exact SHA under release.  Same-name success on another commit is not
-    # evidence about this commit.
-    passing = {
-        run.get("name")
+    # evidence about this commit. When a check ran more than once on the SHA
+    # (re-run or workflow_dispatch), only its LATEST run decides; a stale
+    # success can never authorize a release after a later failure.
+    relevant = [
+        run
         for run in runs
-        if isinstance(run, dict)
-        and run.get("head_sha") == sha
-        and run.get("status") == "completed"
-        and run.get("conclusion") == "success"
-    }
+        if isinstance(run, dict) and run.get("head_sha") == sha and run.get("status") == "completed"
+    ]
+    latest: dict[str, dict] = {}
+    for run in relevant:
+        name = run.get("name")
+        if not isinstance(name, str):
+            continue
+        previous = latest.get(name)
+        if previous is None or _run_order(run) >= _run_order(previous):
+            latest[name] = run
+    passing = {name for name, run in latest.items() if run.get("conclusion") == "success"}
     missing = [name for name in REQUIRED_CHECKS if name not in passing]
     if missing:
         raise VerifyError(
@@ -193,7 +222,13 @@ def verify(
 
     body = _changelog_section(changelog, normalized)
     notes = _build_notes(version=normalized, sha=sha, section=body)
-    return ReleaseContext(version=normalized, tag=tag, sha=sha, notes=notes)
+    return ReleaseContext(
+        version=normalized,
+        tag=tag,
+        sha=sha,
+        notes=notes,
+        prerelease=is_prerelease(normalized),
+    )
 
 
 def _read_lines(path: str | None) -> list[str]:
@@ -246,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
                     sha=args.sha,
                     section=_changelog_section((root / "CHANGELOG.md").read_text(), version),
                 ),
+                prerelease=is_prerelease(version),
             )
         else:
             if not args.check_runs:
@@ -272,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         out.write(f"version={ctx.version}\n")
         out.write(f"tag={ctx.tag}\n")
         out.write(f"sha={ctx.sha}\n")
+        out.write(f"prerelease={'true' if ctx.prerelease else 'false'}\n")
     notes_path = Path(args.notes_file)
     notes_path.parent.mkdir(parents=True, exist_ok=True)
     notes_path.write_text(notes)

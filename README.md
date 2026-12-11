@@ -1048,8 +1048,10 @@ Releases are two-phase and never push directly to `main`:
    `version=X.Y.Z` (and optionally `sha=<40-char commit>`, which must be an
    ancestor of `main`). The workflow has three jobs:
 
-   - `verify` resolves the source SHA (default: `main` HEAD), checks out that
-     exact commit, and runs `scripts/release/verify_gate.py`. It fails closed
+   - `verify` resolves the source SHA (default: `main` HEAD), stays on
+     `main` and reads the three release files at that exact commit with
+     `git show` (`git archive` is used in `publish`), then runs
+     `scripts/release/verify_gate.py`. It fails closed
      unless `pyproject.toml` and `oauth2_server.__version__` both equal the
      requested version, the `vX.Y.Z` tag and GitHub Release are absent, the
      `gate`, `db-tests` and `conformance` checks all report `success` with
@@ -1057,8 +1059,13 @@ Releases are two-phase and never push directly to `main`:
      non-empty `## [X.Y.Z]` section. Check runs are fetched with
      `gh api --paginate` and normalized by
      `scripts/release/collect_check_runs.py`; a same-name success on a
-     different commit never satisfies the gate.
-   - `publish` checks out the verified SHA with `persist-credentials: false`,
+     different commit never satisfies the gate, and if a check ran more than
+     once on the release SHA only its latest completed run decides (a stale
+     success never survives a later failure). It also refuses to overwrite
+     an existing `:X.Y.Z` GHCR tag, so a retry after a partial failure stays
+     immutable. `workflow_dispatch` is only honoured from `main`.
+   - `publish` materialises the verified source tree from `git archive
+     <SHA>` on a `main` checkout (`persist-credentials: false`),
      builds `Dockerfile`, and pushes
      `ghcr.io/ianlintner/python-oauth2-server:X.Y.Z` and `:sha-<sha>` with OCI
      version/revision labels. It never moves `latest` (main CI owns that tag)
@@ -1071,6 +1078,8 @@ Releases are two-phase and never push directly to `main`:
      `gh release create vX.Y.Z --target <sha> --title vX.Y.Z --notes-file ...`.
      It reads back `gh release view` and `git ls-remote --tags origin` into the
      job summary. A failure before this step leaves no tag and no Release.
+     Prerelease versions (`rcN`/`aN`/`bN`) are created with `--prerelease
+     --latest=false`, so they never become the repository's "Latest" release.
 
    To verify a published image yourself::
 
