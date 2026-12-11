@@ -35,7 +35,9 @@ _INSECURE_JWT_SECRETS = {"secret", "changeme", "your-256-bit-secret", "jwt_secre
 
 
 class Config(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="OAUTH2_", populate_by_name=True)
+    model_config = SettingsConfigDict(
+        env_prefix="OAUTH2_", populate_by_name=True, hide_input_in_errors=True
+    )
 
     database_url: str = "sqlite+aiosqlite://"
     jwt_secret: str
@@ -207,8 +209,8 @@ class Config(BaseSettings):
     # Per-provider endpoint overrides (contract §4.1 / §7.10, TS T-06 #66).
     # When unset, services/social.py uses its historic provider URLs. When set,
     # each is an absolute http(s) URL; http is accepted ONLY for loopback hosts
-    # and only in conformance mode or `OAUTH2_ENV=test` (see the validator
-    # below). This is a sensitive config surface: see the PR body.
+    # and only in conformance mode or a non-production `OAUTH2_ENV`
+    # (`test`, `development`, `dev`, `local`) (see the validator below).
     google_auth_url: str | None = None
     google_token_url: str | None = None
     google_userinfo_url: str | None = None
@@ -397,8 +399,8 @@ class Config(BaseSettings):
 
         Every override must be an absolute http(s) URL without credentials,
         query or fragment. `http` is accepted only for loopback hosts and only
-        in conformance mode (`OAUTH2_CONFORMANCE_MODE=1`) or a known test
-        environment (`OAUTH2_ENV=test`), so the runner's mock IdP works while
+        in conformance mode (`OAUTH2_CONFORMANCE_MODE=1`) or a non-production
+        `OAUTH2_ENV` (`test`, `development`, `dev`, `local`), so the mock IdP works while
         production can never be pointed at a plaintext or internal endpoint.
         """
         insecure_ok = self.social_endpoints_allow_insecure
