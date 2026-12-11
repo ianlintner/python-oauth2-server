@@ -129,7 +129,9 @@ def _social_guard_flag(config: Config) -> bool:
     return getattr(config, "social_endpoints_allow_insecure", False)
 
 
-def _with_guard_flag(rc: ProviderRuntimeConfig | None, config: Config) -> ProviderRuntimeConfig | None:
+def _with_guard_flag(
+    rc: ProviderRuntimeConfig | None, config: Config
+) -> ProviderRuntimeConfig | None:
     if rc is None:
         return None
     overridden = any(
@@ -173,7 +175,8 @@ def _resolve_provider_config_base(config: Config, provider: str) -> ProviderRunt
             redirect_uri=_redirect_uri(config, "google", config.google_redirect_uri),
             authorize_url=config.google_auth_url or "https://accounts.google.com/o/oauth2/v2/auth",
             token_url=config.google_token_url or "https://oauth2.googleapis.com/token",
-            userinfo_url=config.google_userinfo_url or "https://www.googleapis.com/oauth2/v2/userinfo",
+            userinfo_url=config.google_userinfo_url
+            or "https://www.googleapis.com/oauth2/v2/userinfo",
             scope="openid email profile",
             pkce=True,
         )
@@ -276,13 +279,21 @@ def build_authorize_url(rc: ProviderRuntimeConfig, state: str, code_challenge: s
 
 
 async def _provider_post(
-    http_client: httpx.AsyncClient, rc: ProviderRuntimeConfig, url: str, *, data: dict[str, str], headers: dict[str, str]
+    http_client: httpx.AsyncClient,
+    rc: ProviderRuntimeConfig,
+    url: str,
+    *,
+    data: dict[str, str],
+    headers: dict[str, str],
 ) -> httpx.Response:
     """POST to a provider endpoint; overridden endpoints go through the guard."""
     if not rc.endpoints_overridden:
         return await http_client.post(url, data=data, headers=headers)
     return await post_to_social_endpoint(
-        http_client, url, data=data, headers=headers,
+        http_client,
+        url,
+        data=data,
+        headers=headers,
         allow_insecure=rc.allow_insecure_provider_endpoints,
     )
 
@@ -308,9 +319,7 @@ async def exchange_code(
         data["code_verifier"] = pkce_verifier
     headers = {"Accept": "application/json"}
     try:
-        response = await _provider_post(
-            http_client, rc, rc.token_url, data=data, headers=headers
-        )
+        response = await _provider_post(http_client, rc, rc.token_url, data=data, headers=headers)
     except (httpx.HTTPError, OutboundTargetError) as exc:
         raise ProviderError(f"token exchange request failed: {exc}") from exc
     if response.status_code != 200:
@@ -333,13 +342,17 @@ async def exchange_code(
 # ---------------------------------------------------------------------------
 
 
-async def _get_json(http_client: httpx.AsyncClient, rc: ProviderRuntimeConfig, url: str, headers: dict[str, str]) -> Any:
+async def _get_json(
+    http_client: httpx.AsyncClient, rc: ProviderRuntimeConfig, url: str, headers: dict[str, str]
+) -> Any:
     try:
         if not rc.endpoints_overridden:
             response = await http_client.get(url, headers=headers)
         else:
             response = await get_from_social_endpoint(
-                http_client, url, headers=headers,
+                http_client,
+                url,
+                headers=headers,
                 allow_insecure=rc.allow_insecure_provider_endpoints,
             )
     except (httpx.HTTPError, OutboundTargetError) as exc:
@@ -372,7 +385,9 @@ async def _fetch_google_userinfo(
     # userinfo v2 endpoint reliably includes `verified_email`; the runner's
     # mock IdP uses the OIDC-standard `email_verified`. Both are explicit
     # provider assertions; missing/false in either form fails closed.
-    verified = data.get("verified_email", data.get("email_verified")) if isinstance(data, dict) else None
+    verified = (
+        data.get("verified_email", data.get("email_verified")) if isinstance(data, dict) else None
+    )
     if verified is not True:
         raise ProviderError("Google email not verified")
     return SocialUserInfo(
@@ -447,7 +462,11 @@ async def _fetch_github_userinfo(
     # fail-closed default for real GitHub deployments.
     if rc.userinfo_url != "https://api.github.com/user":
         email = data.get("email") if isinstance(data, dict) else None
-        verified = data.get("email_verified", data.get("verified_email")) if isinstance(data, dict) else None
+        verified = (
+            data.get("email_verified", data.get("verified_email"))
+            if isinstance(data, dict)
+            else None
+        )
         if not email or verified is not True:
             raise ProviderError("No email found")
         primary = email

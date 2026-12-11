@@ -66,7 +66,9 @@ def test_default_provider_endpoints_are_unchanged(monkeypatch):
     assert google.userinfo_url == "https://www.googleapis.com/oauth2/v2/userinfo"
     assert github.authorize_url == "https://github.com/login/oauth/authorize"
     assert github.token_url == "https://github.com/login/oauth/access_token"
-    assert microsoft.authorize_url == "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+    assert (
+        microsoft.authorize_url == "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+    )
     assert microsoft.token_url == "https://login.microsoftonline.com/common/oauth2/v2.0/token"
     assert microsoft.userinfo_url == "https://graph.microsoft.com/v1.0/me"
 

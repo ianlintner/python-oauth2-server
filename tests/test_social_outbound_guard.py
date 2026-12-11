@@ -17,7 +17,12 @@ from oauth2_server.services import social
 SECRET = "unit-test-secret-not-for-production-0123456789abcdef"
 
 
-def _rc(authorize_url="https://accounts.google.com/o/oauth2/v2/auth", token_url="https://oauth2.googleapis.com/token", userinfo_url="https://www.googleapis.com/oauth2/v2/userinfo", allow_insecure=False):
+def _rc(
+    authorize_url="https://accounts.google.com/o/oauth2/v2/auth",
+    token_url="https://oauth2.googleapis.com/token",
+    userinfo_url="https://www.googleapis.com/oauth2/v2/userinfo",
+    allow_insecure=False,
+):
     return social.ProviderRuntimeConfig(
         provider="google",
         client_id="g-id",

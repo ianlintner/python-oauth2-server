@@ -403,7 +403,10 @@ class Config(BaseSettings):
         """
         insecure_ok = self.social_endpoints_allow_insecure
         for name in (
-            "google", "microsoft", "github", "azure",
+            "google",
+            "microsoft",
+            "github",
+            "azure",
         ):
             for suffix in ("auth_url", "token_url", "userinfo_url"):
                 field = f"{name}_{suffix}"
@@ -421,8 +424,7 @@ class Config(BaseSettings):
                 if parts.query or parts.fragment:
                     raise ValueError(f"{field} must not carry a query or fragment")
                 if parts.scheme == "http" and not (
-                    insecure_ok
-                    and parts.hostname in ("localhost", "127.0.0.1", "::1", "[::1]")
+                    insecure_ok and parts.hostname in ("localhost", "127.0.0.1", "::1", "[::1]")
                 ):
                     raise ValueError(
                         f"{field} must use https (loopback http is allowed only "

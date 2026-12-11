@@ -136,7 +136,12 @@ async def test_capabilities_advertise_exactly_what_is_implemented(conformance_en
         # Schema: interface_version const 2, no mtls/instances unless advertised.
         assert resp.json() == {
             "interface_version": 2,
-            "capabilities": ["test-clock", "dpop-nonce-mode", "storage-fault", "provider-base-url-configurable"],
+            "capabilities": [
+                "test-clock",
+                "dpop-nonce-mode",
+                "storage-fault",
+                "provider-base-url-configurable",
+            ],
         }
 
 

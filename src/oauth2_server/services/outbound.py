@@ -150,7 +150,9 @@ async def get_from_social_endpoint(
         )
     if allow_insecure and _is_loopback_http(url):
         return await http_client.get(url, headers=headers, follow_redirects=False)
-    raise OutboundTargetError("social provider endpoint is not an allowed https or loopback-test target")
+    raise OutboundTargetError(
+        "social provider endpoint is not an allowed https or loopback-test target"
+    )
 
 
 async def post_to_social_endpoint(
@@ -171,7 +173,9 @@ async def post_to_social_endpoint(
         )
     if allow_insecure and _is_loopback_http(url):
         return await http_client.post(url, data=data, headers=headers, follow_redirects=False)
-    raise OutboundTargetError("social provider endpoint is not an allowed https or loopback-test target")
+    raise OutboundTargetError(
+        "social provider endpoint is not an allowed https or loopback-test target"
+    )
 
 
 def _is_loopback_http(url: str) -> bool:
