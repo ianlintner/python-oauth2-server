@@ -1,14 +1,14 @@
 """Tests for scripts/release/bump_version.py.
 
 The bump script edits four files (pyproject.toml, __init__.py, uv.lock,
-CHANGELOG.md).  Every test runs it against a disposable copy of the real
-files from the repository root so no network access and no test fixture
-duplication is needed.
+CHANGELOG.md).  Every test runs it against a disposable copy with a FIXED
+baseline (0.1.0), independent of the checkout's current version, so a real
+release bump does not break the tests on the release branch.  No network
+access is needed.
 """
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +17,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "release" / "bump_version.py"
+BASELINE = "0.1.0"
 
 
 @pytest.fixture
@@ -29,16 +30,45 @@ def bump(tmp_path: Path):
 
     root = tmp_path / "repo"
     root.mkdir()
-    (root / "pyproject.toml").write_text((REPO_ROOT / "pyproject.toml").read_text())
-    (root / "uv.lock").write_text((REPO_ROOT / "uv.lock").read_text())
-    (root / "src" / "oauth2_server").mkdir(parents=True)
-    shutil.copy(
-        REPO_ROOT / "src" / "oauth2_server" / "__init__.py",
-        root / "src" / "oauth2_server" / "__init__.py",
-    )
 
-    def set_lock_version(text: str, new: str, *, only_project: bool = True) -> None:
-        """Rewrite the project's own version line in uv.lock (realistic shape)."""
+    def fixed_version(text: str) -> str:
+        import re
+
+        text = re.sub(r'(?m)^(version\s*=\s*)"[^"]+"', rf'\g<1>"{BASELINE}"', text, count=1)
+        return re.sub(
+            r'(?m)^__version__\s*=\s*"[^"]+"\s*$',
+            f'__version__ = "{BASELINE}"',
+            text,
+            count=1,
+        )
+
+    (root / "pyproject.toml").write_text(fixed_version((REPO_ROOT / "pyproject.toml").read_text()))
+    (root / "src" / "oauth2_server").mkdir(parents=True)
+    (root / "src" / "oauth2_server" / "__init__.py").write_text(
+        fixed_version((REPO_ROOT / "src" / "oauth2_server" / "__init__.py").read_text())
+    )
+    lock_text = (REPO_ROOT / "uv.lock").read_text()
+    in_project = False
+    lines = lock_text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == 'name = "oauth2-server"':
+            in_project = True
+            continue
+        if in_project and stripped.startswith("version = "):
+            lines[i] = f'version = "{BASELINE}"\n'
+            break
+    lock_text = "".join(lines)
+    # Realistic dependency line pinned at the same version string as the
+    # project, to exercise the index-based lock guard's actual error path.
+    lock_text = lock_text.replace(
+        'name = "annotated-types"\nversion = "0.7.0"',
+        f'name = "annotated-types"\nversion = "{BASELINE}"',
+    )
+    (root / "uv.lock").write_text(lock_text)
+
+    def set_lock_version(text: str, new: str) -> None:
+        """Rewrite only the project's own version line in uv.lock."""
         lines = text.splitlines(keepends=True)
         in_project = False
         for i, line in enumerate(lines):
@@ -46,8 +76,8 @@ def bump(tmp_path: Path):
             if stripped == 'name = "oauth2-server"':
                 in_project = True
                 continue
-            if in_project and stripped.startswith("version = ") and stripped.endswith('"0.1.0"'):
-                lines[i] = line.replace('"0.1.0"', f'"{new}"')
+            if in_project and stripped.startswith("version = "):
+                lines[i] = f'version = "{new}"\n'
                 break
         (root / "uv.lock").write_text("".join(lines))
 
@@ -64,12 +94,14 @@ def bump(tmp_path: Path):
             if self.mode == "lock_other_change":
                 lines = text.splitlines(keepends=True)
                 for i, line in enumerate(lines):
-                    if line.strip() == 'version = "1.0.0"':
-                        lines[i] = 'version = "1.0.1"\n'
+                    if (
+                        i > 10
+                        and line.strip().startswith("version = ")
+                        and line.strip() != f'version = "{BASELINE}"'
+                    ):
+                        lines[i] = f'version = "{BASELINE}"\n'
                         break
                 (root / "uv.lock").write_text("".join(lines))
-            elif self.mode == "ok":
-                set_lock_version(text, "NEW")
             return subprocess.CompletedProcess(args, 0, "", "")
 
     runner = Runner()
@@ -89,6 +121,9 @@ def test_version_validation_rejects_garbage_and_accepts_pep440_prerelease(bump):
         "1.2.3+meta",
         "-1.2.3",
         "1.2.3-rc.1",  # non-PEP-440 form that uv canonicalizes differently
+        "1.2.3rc01",  # non-canonical prerelease: uv writes rc1 in uv.lock
+        "1.2.3rc\u0661",  # Unicode digit: must be rejected, not KeyError
+        "1.2.3\u0661.4",
         "1.2.3\n",  # fullmatch must reject trailing newline
         "1.2.3rc",  # suffix needs a number
     ]:
@@ -103,7 +138,7 @@ def test_version_validation_rejects_garbage_and_accepts_pep440_prerelease(bump):
 def test_rejects_not_strictly_greater(bump):
     module, root, runner, tags, _ = bump
     (root / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n")
-    for version in ["0.1.0", "0.0.9", "0.1.0rc1"]:
+    for version in [BASELINE, "0.0.9", "0.1.0rc1"]:
         with pytest.raises(module.BumpError, match="greater"):
             module.bump(root, version, uv_runner=runner, existing_tags=tags)
 
@@ -118,9 +153,15 @@ def test_rejects_existing_tag(bump):
 
 
 def test_updates_version_sources_and_runs_uv_lock(bump):
-    module, root, runner, tags, _ = bump
+    module, root, runner, tags, set_lock_version = bump
     (root / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n")
-    module.bump(root, "v0.2.0", uv_runner=runner, existing_tags=tags)
+
+    def runner_with_lock(args, cwd):
+        runner.calls.append(args)
+        set_lock_version((root / "uv.lock").read_text(), "0.2.0")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    module.bump(root, "v0.2.0", uv_runner=runner_with_lock, existing_tags=tags)
     assert 'version = "0.2.0"' in (root / "pyproject.toml").read_text()
     assert '__version__ = "0.2.0"' in (root / "src/oauth2_server/__init__.py").read_text()
     assert runner.calls == [["uv", "lock"]]
@@ -144,13 +185,24 @@ def test_prerelease_bump_uses_pep440_form_everywhere(bump):
 
 
 def test_promotes_changelog_and_reseeds_unreleased(bump):
-    module, root, runner, tags, _ = bump
+    module, root, runner, tags, set_lock_version = bump
     changelog = root / "CHANGELOG.md"
     changelog.write_text(
         "# Changelog\n\n## [Unreleased]\n\n### Added\n- Something\n\n"
         "## [0.1.0] — 2026-01-01\n\n- Old\n"
     )
-    module.bump(root, "0.2.0", uv_runner=runner, existing_tags=tags, today="2026-12-10")
+
+    def runner_with_lock(args, cwd):
+        set_lock_version((root / "uv.lock").read_text(), "0.2.0")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    module.bump(
+        root,
+        "0.2.0",
+        uv_runner=runner_with_lock,
+        existing_tags=tags,
+        today="2026-12-10",
+    )
     text = changelog.read_text()
     assert "## [Unreleased]\n\n## [0.2.0] — 2026-12-10\n\n### Added\n- Something" in text
     assert text.index("## [Unreleased]") < text.index("## [0.2.0]")
@@ -165,34 +217,40 @@ def test_requires_changelog_unreleased_section(bump):
 
 
 def test_fails_when_lock_diff_touches_other_dependencies(bump):
+    """The dependency line is pinned at the project's old version string."""
     module, root, runner, tags, _ = bump
     (root / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n")
+    lock = (root / "uv.lock").read_text()
+    assert f'version = "{BASELINE}"' in lock
+    assert lock.count(f'version = "{BASELINE}"') >= 2
     runner.mode = "lock_other_change"
-    with pytest.raises(module.BumpError, match="uv.lock"):
+    with pytest.raises(module.BumpError, match="dependency line"):
         module.bump(root, "0.2.0", uv_runner=runner, existing_tags=tags)
 
 
 def test_lock_guard_rejects_same_version_string_on_dependency_line(bump):
     """Regression: guard must check line INDEX, not just text equality."""
-    module, root, runner, tags, _ = bump
+    module, root, runner, tags, set_lock_version = bump
     (root / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n")
 
     def same_text_other_line(args, cwd):
         runner.calls.append(args)
+        # Change a dependency pinned at the project's old version; the
+        # index-based guard must reject it while allowing the project line.
+        text = (root / "uv.lock").read_text()
+        set_lock_version(text, "0.2.0")
         lines = (root / "uv.lock").read_text().splitlines(keepends=True)
-        # Change a dependency's version line to text identical to the old
-        # project version; the index-based guard must still reject it.
         found_dep = False
         for i, line in enumerate(lines):
-            if i > 10 and line.strip() == 'version = "1.0.0"':
-                lines[i] = 'version = "0.1.0"\n'
+            if i > 10 and line.strip() == f'version = "{BASELINE}"':
+                lines[i] = 'version = "0.1.1"\n'
                 found_dep = True
                 break
-        if found_dep:
-            (root / "uv.lock").write_text("".join(lines))
+        assert found_dep, "fixture must contain a dependency at the baseline version"
+        (root / "uv.lock").write_text("".join(lines))
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    with pytest.raises(module.BumpError, match="uv.lock"):
+    with pytest.raises(module.BumpError, match="dependency line"):
         module.bump(root, "0.2.0", uv_runner=same_text_other_line, existing_tags=tags)
 
 
@@ -218,9 +276,14 @@ def test_version_sync_test_would_pass_after_bump(bump):
     """Guard D8: the two version sources must agree after the script runs."""
     import re
 
-    module, root, runner, tags, _ = bump
+    module, root, runner, tags, set_lock_version = bump
     (root / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n")
-    module.bump(root, "0.2.0", uv_runner=runner, existing_tags=tags)
+
+    def runner_with_lock(args, cwd):
+        set_lock_version((root / "uv.lock").read_text(), "0.2.0")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    module.bump(root, "0.2.0", uv_runner=runner_with_lock, existing_tags=tags)
     pyproject_version = re.search(
         r'^version = "([^"]+)"', (root / "pyproject.toml").read_text(), re.M
     ).group(1)

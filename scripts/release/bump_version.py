@@ -42,7 +42,7 @@ from datetime import date
 from pathlib import Path
 
 # PEP 440 release + optional prerelease: 1.2.3, 1.2.3rc1, 1.2.3a2, 1.2.3b4
-VERSION_RE = re.compile(r"(?P<release>\d+\.\d+\.\d+)(?P<pre>(?:rc|a|b)\d+)?")
+VERSION_RE = re.compile(r"(?P<release>[0-9]+\.[0-9]+\.[0-9]+)(?P<pre>(?:rc|a|b)(?:0|[1-9][0-9]*))?")
 PYPROJECT_VERSION_RE = re.compile(r'(?m)^(version\s*=\s*)"([^"]+)"')
 INIT_VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.M)
 UNRELEASED_RE = re.compile(r"(?m)^##\s+\[Unreleased\]\s*$")

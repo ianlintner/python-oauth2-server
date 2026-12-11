@@ -56,7 +56,7 @@ jobs:
           import os, re, sys, subprocess
           raw = os.environ["VERSION_INPUT"]
           version = raw[1:] if raw.startswith("v") else raw
-          if not re.fullmatch(r"\d+\.\d+\.\d+(?:(?:rc|a|b)\d+)?", version):
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:(?:rc|a|b)(?:0|[1-9][0-9]*))?", version):
               sys.exit(f"error: invalid version {raw!r}: expected X.Y.Z[rcN|aN|bN] (PEP 440)")
           tags = subprocess.run(
               ["git", "tag", "--list", f"v{version}"],
