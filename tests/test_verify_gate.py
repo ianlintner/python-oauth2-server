@@ -1,0 +1,367 @@
+"""Tests for scripts/release/verify_gate.py.
+
+The gate is pure: it receives check-run JSON, checkout files and optional
+tag/release facts, and either returns a verified release context or raises
+``VerifyError``.  No network, git or GitHub calls occur in the module itself;
+the workflow supplies the facts.  Every D4 failure mode has a RED test.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "release" / "verify_gate.py"
+SHA = "0123456789abcdef0123456789abcdef01234567"
+REQUIRED_CHECKS = ("gate", "db-tests", "conformance")
+
+
+@pytest.fixture(scope="module")
+def gate():
+    sys.path.insert(0, str(SCRIPT.parent))
+    try:
+        import verify_gate
+    finally:
+        sys.path.pop(0)
+    return verify_gate
+
+
+def check_runs(names_success=REQUIRED_CHECKS, *, failing=(), other_sha=(), extra=()):
+    """Build a paginated-shaped check-runs payload.
+
+    ``names_success`` are successful checks on ``SHA``. ``failing`` are checks
+    on SHA with ``conclusion: failure``. ``other_sha`` are successful checks
+    whose ``head_sha`` is a DIFFERENT commit (must not satisfy the gate).
+    ``extra`` are unrelated successful checks on the exact SHA.
+    """
+    items = []
+    for name in names_success:
+        items.append(
+            {"name": name, "status": "completed", "conclusion": "success", "head_sha": SHA}
+        )
+    for name in failing:
+        items.append(
+            {"name": name, "status": "completed", "conclusion": "failure", "head_sha": SHA}
+        )
+    for name in other_sha:
+        items.append(
+            {
+                "name": name,
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": "f" * 40,
+            }
+        )
+    for name in extra:
+        items.append(
+            {"name": name, "status": "completed", "conclusion": "success", "head_sha": SHA}
+        )
+    return {"total_count": len(items), "check_runs": items}
+
+
+@pytest.fixture
+def files():
+    return {
+        "pyproject.toml": '[project]\nname = "oauth2-server"\nversion = "0.1.0"\n',
+        "__init__.py": '__version__ = "0.1.0"\nfoo = 1\n',
+        "CHANGELOG.md": (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "## [0.1.0] — 2026-12-11\n\n"
+            "### Added\n\n"
+            "- First release.\n\n"
+            "## [0.0.1] — 2026-01-01\n\n"
+            "- Older entry.\n"
+        ),
+    }
+
+
+def verify(
+    gate, files, version="0.1.0", *, runs=None, tags=(), releases=(), sha=SHA, ancestor=True
+):
+    return gate.verify(
+        version=version,
+        sha=sha,
+        pyproject=files["pyproject.toml"],
+        init=files["__init__.py"],
+        changelog=files["CHANGELOG.md"],
+        check_runs=runs if runs is not None else check_runs(),
+        tags=tags,
+        releases=releases,
+        sha_is_ancestor_of_main=ancestor,
+    )
+
+
+def test_happy_path(gate, files):
+    ctx = verify(gate, files)
+    assert ctx.version == "0.1.0"
+    assert ctx.sha == SHA
+    assert ctx.tag == "v0.1.0"
+    assert "First release." in ctx.notes
+
+
+def test_missing_required_check_fails(gate, files):
+    runs = check_runs(names_success=("gate", "db-tests"))
+    with pytest.raises(gate.VerifyError, match="conformance"):
+        verify(gate, files, runs=runs)
+
+
+def test_failed_check_fails(gate, files):
+    runs = check_runs(names_success=("gate",), failing=("db-tests", "conformance"))
+    with pytest.raises(gate.VerifyError, match="db-tests.*conformance|conformance"):
+        verify(gate, files, runs=runs)
+
+
+def test_success_on_other_sha_does_not_count(gate, files):
+    runs = check_runs(names_success=("gate",), other_sha=("db-tests", "conformance"))
+    with pytest.raises(gate.VerifyError, match="db-tests|conformance"):
+        verify(gate, files, runs=runs)
+
+
+def test_pending_check_fails(gate, files):
+    runs = check_runs(names_success=("gate", "db-tests"))
+    runs["check_runs"].append(
+        {"name": "conformance", "status": "in_progress", "conclusion": None, "head_sha": SHA}
+    )
+    with pytest.raises(gate.VerifyError, match="conformance"):
+        verify(gate, files, runs=runs)
+
+
+def test_paginated_success_is_accepted(gate, files):
+    runs = check_runs(names_success=("gate",), extra=("db-tests", "conformance"))
+    ctx = verify(gate, files, runs=runs)
+    assert ctx.version == "0.1.0"
+
+
+def test_version_mismatch_fails(gate, files):
+    with pytest.raises(gate.VerifyError, match="version"):
+        verify(gate, files, version="0.2.0")
+
+
+def test_version_sync_drift_fails(gate, files):
+    files["__init__.py"] = '__version__ = "0.1.1"\n'
+    with pytest.raises(gate.VerifyError, match="__version__|disagree"):
+        verify(gate, files)
+
+
+def test_missing_version_in_pyproject_fails(gate, files):
+    files["pyproject.toml"] = '[project]\nname = "oauth2-server"\n'
+    with pytest.raises(gate.VerifyError, match="version"):
+        verify(gate, files)
+
+
+def test_existing_tag_fails(gate, files):
+    with pytest.raises(gate.VerifyError, match="tag"):
+        verify(gate, files, tags=("v0.1.0",))
+
+
+def test_existing_release_fails(gate, files):
+    with pytest.raises(gate.VerifyError, match="release"):
+        verify(gate, files, releases=("v0.1.0",))
+
+
+def test_missing_changelog_section_fails(gate, files):
+    files["CHANGELOG.md"] = (
+        "# Changelog\n\n## [Unreleased]\n\n## [0.0.1] — 2026-01-01\n\n- Older.\n"
+    )
+    with pytest.raises(gate.VerifyError, match="CHANGELOG"):
+        verify(gate, files)
+
+
+def test_non_ancestor_sha_fails(gate, files):
+    with pytest.raises(gate.VerifyError, match="ancestor"):
+        verify(gate, files, ancestor=False)
+
+
+def test_invalid_version_format_fails(gate, files):
+    with pytest.raises(gate.VerifyError, match="version"):
+        verify(gate, files, version="not-a-version")
+
+
+def test_v_prefix_is_normalized(gate, files):
+    ctx = verify(gate, files, version="v0.1.0")
+    assert ctx.version == "0.1.0"
+    assert ctx.tag == "v0.1.0"
+
+
+def test_prerelease_version(gate, files):
+    files["pyproject.toml"] = '[project]\nversion = "0.1.0rc1"\n'
+    files["__init__.py"] = '__version__ = "0.1.0rc1"\n'
+    files["CHANGELOG.md"] = (
+        "# Changelog\n\n## [Unreleased]\n\n## [0.1.0rc1] — 2026-12-11\n\n- RC.\n"
+    )
+    ctx = verify(gate, files, version="0.1.0rc1")
+    assert ctx.version == "0.1.0rc1"
+    assert "RC." in ctx.notes
+
+
+def test_notes_include_artifacts_table(gate, files):
+    ctx = verify(gate, files)
+    assert "## Artifacts" in ctx.notes
+    assert "ghcr.io/ianlintner/python-oauth2-server:0.1.0" in ctx.notes
+    assert "ghcr.io/ianlintner/python-oauth2-server:sha-" + SHA in ctx.notes
+    assert SHA in ctx.notes
+    assert "sha256:" in ctx.notes
+    assert "Run" in ctx.notes or "run" in ctx.notes
+
+
+def test_notes_stop_at_next_release(gate, files):
+    ctx = verify(gate, files)
+    assert "First release." in ctx.notes
+    assert "Older entry." not in ctx.notes
+
+
+def test_notes_digest_placeholder_is_replaced(gate, files):
+    ctx = gate.render_notes(
+        ctx=verify(gate, files), digest="sha256:abc123", run_url="https://example/run"
+    )
+    assert "sha256:abc123" in ctx
+    assert "https://example/run" in ctx
+    assert "@sha256:DEPLOY_DIGEST" not in ctx
+
+
+def test_cli_writes_outputs(tmp_path: Path, gate, files):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pyproject.toml").write_text(files["pyproject.toml"])
+    (root / "src" / "oauth2_server").mkdir(parents=True)
+    (root / "src" / "oauth2_server" / "__init__.py").write_text(files["__init__.py"])
+    (root / "CHANGELOG.md").write_text(files["CHANGELOG.md"])
+    (root / "checks.json").write_text(json.dumps(check_runs()))
+    out = tmp_path / "outputs.txt"
+    notes = tmp_path / "notes.md"
+    rc = gate.main(
+        [
+            "--repo-root",
+            str(root),
+            "--version",
+            "0.1.0",
+            "--sha",
+            SHA,
+            "--check-runs",
+            str(root / "checks.json"),
+            "--tags-file",
+            str(tmp_path / "tags.txt"),
+            "--releases-file",
+            str(tmp_path / "releases.txt"),
+            "--ancestor",
+            "true",
+            "--digest",
+            "sha256:deadbeef",
+            "--run-url",
+            "https://example/run/1",
+            "--github-output",
+            str(out),
+            "--notes-file",
+            str(notes),
+        ]
+    )
+    assert rc == 0
+    outputs = out.read_text()
+    assert "version=0.1.0" in outputs
+    assert f"sha={SHA}" in outputs
+    assert "tag=v0.1.0" in outputs
+    assert "sha256:deadbeef" in notes.read_text()
+
+
+def test_check_runs_collector_merges_pages(tmp_path: Path):
+    sys.path.insert(0, str(SCRIPT.parent))
+    try:
+        import collect_check_runs
+    finally:
+        sys.path.pop(0)
+    source = tmp_path / "pages.json"
+    source.write_text(
+        json.dumps({"name": "gate", "head_sha": SHA, "conclusion": "success"})
+        + "\n\n"
+        + json.dumps({"name": "db-tests", "head_sha": SHA, "conclusion": "success"})
+        + "\n"
+        + json.dumps({"name": "conformance", "head_sha": SHA, "conclusion": "success"})
+        + "\n"
+    )
+    target = tmp_path / "merged.json"
+    assert collect_check_runs.main([str(source), str(target)]) == 0
+    merged = json.loads(target.read_text())
+    assert [run["name"] for run in merged["check_runs"]] == ["gate", "db-tests", "conformance"]
+    assert merged["total_count"] == 3
+
+
+def test_check_runs_collector_rejects_invalid_page(tmp_path: Path):
+    sys.path.insert(0, str(SCRIPT.parent))
+    try:
+        import collect_check_runs
+    finally:
+        sys.path.pop(0)
+    source = tmp_path / "pages.json"
+    source.write_text('{"name": "gate"}\nnot-json\n')
+    assert collect_check_runs.main([str(source), str(tmp_path / "merged.json")]) == 1
+
+
+def test_render_notes_only_cli_skips_gates(tmp_path: Path, gate, files):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pyproject.toml").write_text(files["pyproject.toml"])
+    (root / "src").mkdir()
+    (root / "CHANGELOG.md").write_text(files["CHANGELOG.md"])
+    # No check-runs file, no pyproject/__init__ version checks: the full gate
+    # already ran in `verify`. This path must still render digest + run URL.
+    out = tmp_path / "outputs.txt"
+    notes = tmp_path / "notes.md"
+    rc = gate.main(
+        [
+            "--repo-root",
+            str(root),
+            "--version",
+            "0.1.0",
+            "--sha",
+            SHA,
+            "--ancestor",
+            "true",
+            "--render-notes-only",
+            "--digest",
+            "sha256:abcdef",
+            "--run-url",
+            "https://example/run/2",
+            "--github-output",
+            str(out),
+            "--notes-file",
+            str(notes),
+        ]
+    )
+    assert rc == 0
+    rendered = notes.read_text()
+    assert "sha256:abcdef" in rendered
+    assert "https://example/run/2" in rendered
+    assert "First release." in rendered
+
+
+def test_full_gate_requires_check_runs(tmp_path: Path, gate, files):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "pyproject.toml").write_text(files["pyproject.toml"])
+    (root / "src" / "oauth2_server").mkdir(parents=True)
+    (root / "src" / "oauth2_server" / "__init__.py").write_text(files["__init__.py"])
+    (root / "CHANGELOG.md").write_text(files["CHANGELOG.md"])
+    assert (
+        gate.main(
+            [
+                "--repo-root",
+                str(root),
+                "--version",
+                "0.1.0",
+                "--sha",
+                SHA,
+                "--ancestor",
+                "true",
+                "--github-output",
+                str(tmp_path / "out.txt"),
+                "--notes-file",
+                str(tmp_path / "notes.md"),
+            ]
+        )
+        == 1
+    )

@@ -1044,11 +1044,43 @@ Releases are two-phase and never push directly to `main`:
    `pull_request` workflows, hence that dispatch; `publish-image` is push-only
    and does not run on the dispatched run.
 2. **Tag and publish.** After the bump PR is reviewed and merged through the
-   normal path, the owner dispatches the phase-2 release workflow from the
-   merged `main` commit. That workflow (ticket 2/3 of the release epic) tags
-   `vX.Y.Z` with `GITHUB_TOKEN` and publishes the versioned OCI image plus the
-   GitHub Release. Neither phase uses a PAT, admin bypass or direct push to a
-   protected branch.
+   normal path, the owner dispatches `.github/workflows/release.yml` with
+   `version=X.Y.Z` (and optionally `sha=<40-char commit>`, which must be an
+   ancestor of `main`). The workflow has three jobs:
+
+   - `verify` resolves the source SHA (default: `main` HEAD), checks out that
+     exact commit, and runs `scripts/release/verify_gate.py`. It fails closed
+     unless `pyproject.toml` and `oauth2_server.__version__` both equal the
+     requested version, the `vX.Y.Z` tag and GitHub Release are absent, the
+     `gate`, `db-tests` and `conformance` checks all report `success` with
+     `head_sha` equal to that exact commit, and `CHANGELOG.md` has a
+     non-empty `## [X.Y.Z]` section. Check runs are fetched with
+     `gh api --paginate` and normalized by
+     `scripts/release/collect_check_runs.py`; a same-name success on a
+     different commit never satisfies the gate.
+   - `publish` checks out the verified SHA with `persist-credentials: false`,
+     builds `Dockerfile`, and pushes
+     `ghcr.io/ianlintner/python-oauth2-server:X.Y.Z` and `:sha-<sha>` with OCI
+     version/revision labels. It never moves `latest` (main CI owns that tag)
+     and never writes to a branch. The build-push digest is read back from the
+     registry with `docker buildx imagetools inspect <tag>@<digest>` for both
+     tags before the job succeeds.
+   - `release` re-checks that the tag/Release are still absent, renders notes
+     from the CHANGELOG section plus an Artifacts table (image refs with the
+     real `@sha256:` digest, source SHA and run link), and calls
+     `gh release create vX.Y.Z --target <sha> --title vX.Y.Z --notes-file ...`.
+     It reads back `gh release view` and `git ls-remote --tags origin` into the
+     job summary. A failure before this step leaves no tag and no Release.
+
+   To verify a published image yourself::
+
+     docker buildx imagetools inspect ghcr.io/ianlintner/python-oauth2-server:X.Y.Z
+     docker buildx imagetools inspect ghcr.io/ianlintner/python-oauth2-server:X.Y.Z@sha256:<digest>
+
+   Both must resolve to the same manifest digest recorded in the Release notes.
+   The image's `org.opencontainers.image.version` and `.revision` labels must
+   match the release version and source SHA. Neither phase uses a PAT, admin
+   bypass or direct push to a protected branch.
 
 **Prerequisite (owner decision, not yet enabled):** this repository's Actions
 setting *Allow GitHub Actions to create and approve pull requests* is currently

@@ -1,0 +1,293 @@
+name: Release
+
+# Phase 2 of the two-phase, PR-gated release flow. Publishes ONLY from a
+# commit that already passed the required PR checks on merged main:
+#
+#   verify  -> all D4 gates fail closed (version sync, tag/release absent,
+#              required check-runs SUCCESS on the exact SHA, CHANGELOG entry)
+#   publish -> build Dockerfile at the verified SHA, push versioned + sha-
+#              tags to GHCR (never `latest`: main CI owns that tag), read the
+#              pushed digest back via `docker buildx imagetools inspect`
+#   release -> render notes with the real digest and create the tag + GitHub
+#              Release via `gh release create --target <verified SHA>`
+#
+# This workflow NEVER writes to a branch. No step below runs `git push` or
+# `git commit`. It uses GITHUB_TOKEN only; no PAT, no bypass, no secrets
+# beyond the token. Tags are not ruleset-protected, so contents:write is
+# sufficient for `gh release create` to create the tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, X.Y.Z[rcN|aN|bN] (leading v accepted)"
+        required: true
+        type: string
+      sha:
+        description: "Optional 40-char source SHA (default: main HEAD; must be an ancestor of main)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.gate.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and validate source SHA
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          sha="$INPUT_SHA"
+          if [ -z "$sha" ]; then
+            sha="$(git rev-parse origin/main)"
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be 40 lowercase hex characters, got '$sha'" >&2
+            exit 1
+          fi
+          # The explicit SHA must already be reachable from main; a release
+          # never publishes an unmerged or rewritten commit.
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::SHA $sha is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Source SHA: $sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out the exact source SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Collect check runs for the exact SHA (paginated)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # `--jq '.check_runs[]'` turns each page into NDJSON, so the
+          # collector never has to guess where concatenated JSON pages end.
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" \
+            --jq '.check_runs[]' > check-runs.ndjson
+          python3 scripts/release/collect_check_runs.py check-runs.ndjson check-runs.json
+
+      - name: Collect existing tags and releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git ls-remote --tags --refs origin > remote-tags.txt
+          # Keep only bare tag names, stripped of refs/tags/ and ^{} suffixes.
+          awk '{sub(/^refs\/tags\//, "", $2); print $2}' remote-tags.txt > tags.txt
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+            --json tagName --jq '.[].tagName' > releases.txt
+
+      - name: Apply fail-closed release gate
+        id: gate
+        run: |
+          set -euo pipefail
+          python3 scripts/release/verify_gate.py \
+            --repo-root . \
+            --version '${{ inputs.version }}' \
+            --sha '${{ steps.source.outputs.sha }}' \
+            --check-runs check-runs.json \
+            --tags-file tags.txt \
+            --releases-file releases.txt \
+            --ancestor true \
+            --github-output "$GITHUB_OUTPUT" \
+            --notes-file gate-notes.md
+          {
+            echo "### Release gate passed"
+            echo
+            echo "- Requested version: ${{ inputs.version }}"
+            echo "- Source SHA: ${{ steps.source.outputs.sha }}"
+            echo "- Required checks: gate, db-tests, conformance (success on exact SHA)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build and publish versioned image
+    needs: [verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      SHA: ${{ needs.verify.outputs.sha }}
+
+    steps:
+      - name: Check out the verified SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push versioned image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          # `latest` is intentionally absent: main CI owns it.
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ env.VERSION }}
+            ghcr.io/${{ github.repository }}:sha-${{ env.SHA }}
+          labels: |
+            org.opencontainers.image.title=python-oauth2-server
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ env.SHA }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Read the pushed digest back from the registry
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::build-push-action returned an unexpected digest: '$DIGEST'" >&2
+            exit 1
+          fi
+          docker buildx imagetools inspect \
+            "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}@${DIGEST}" > inspect-version.txt
+          docker buildx imagetools inspect \
+            "ghcr.io/${GITHUB_REPOSITORY}:sha-${SHA}@${DIGEST}" > inspect-sha.txt
+          grep -F "$DIGEST" inspect-version.txt
+          grep -F "$DIGEST" inspect-sha.txt
+          echo "Pushed and verified digest: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Create tag and GitHub Release
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      TAG: ${{ needs.verify.outputs.tag }}
+      SHA: ${{ needs.verify.outputs.sha }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+    steps:
+      - name: Check out the verified SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Re-check tag and release are still absent
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::tag $TAG appeared during publishing; refusing to overwrite" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $TAG appeared during publishing; refusing to overwrite" >&2
+            exit 1
+          fi
+
+      - name: Render release notes with the pushed digest
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ needs.verify.outputs.sha }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # The full D4 gate ran in `verify`; this only re-renders notes with
+          # the digest actually read back from the registry by `publish`.
+          python3 scripts/release/verify_gate.py \
+            --repo-root . \
+            --version "$VERSION" \
+            --sha "$SHA" \
+            --ancestor true \
+            --render-notes-only \
+            --digest "$DIGEST" \
+            --run-url "$RUN_URL" \
+            --github-output "$GITHUB_OUTPUT" \
+            --notes-file release-notes.md
+
+      - name: Create the GitHub Release (and its tag)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SHA" \
+            --title "$TAG" \
+            --notes-file release-notes.md
+
+      - name: Read back tag and release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,url,targetCommitish,isDraft,isPrerelease > release-view.json
+          git ls-remote --tags origin "refs/tags/${TAG}" > tag-ref.txt
+          {
+            echo "### Published $TAG"
+            echo
+            echo "- Source SHA: \`$SHA\`"
+            echo "- Image digest: \`$DIGEST\`"
+            echo '- Release:'
+            echo '```json'
+            cat release-view.json
+            echo '```'
+            echo '- Tag ref:'
+            echo '```'
+            cat tag-ref.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
