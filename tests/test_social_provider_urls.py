@@ -105,6 +105,19 @@ def test_loopback_override_allowed_in_conformance_mode(monkeypatch):
     assert config.google_auth_url == "http://127.0.0.1:8098/authorize"
 
 
+@pytest.mark.parametrize("environment", ["test", "development", "dev", "local"])
+def test_loopback_override_allowed_in_non_production_env(monkeypatch, environment):
+    monkeypatch.delenv("OAUTH2_CONFORMANCE_MODE", raising=False)
+    monkeypatch.setenv("OAUTH2_ENV", environment)
+    config = Config(
+        **{
+            **BASE,
+            "google_auth_url": "http://127.0.0.1:8098/authorize",
+        }
+    )
+    assert config.social_endpoints_allow_insecure is True
+
+
 def test_insecure_override_refused_for_other_hosts_even_in_test(monkeypatch):
     monkeypatch.setenv("OAUTH2_ENV", "test")
     with pytest.raises(ValueError):

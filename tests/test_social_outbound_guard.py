@@ -75,5 +75,16 @@ async def test_secret_evaluation_public_https_uses_pinned_target(monkeypatch):
     assert token == "at"
 
 
+async def test_guard_refuses_non_loopback_http_even_with_flag():
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+    from oauth2_server.services.outbound import OutboundTargetError, get_from_social_endpoint
+
+    with pytest.raises(OutboundTargetError):
+        await get_from_social_endpoint(
+            client, "http://evil.example/userinfo", headers={}, allow_insecure=True
+        )
+    await client.aclose()
+
+
 async def _public(host, port):
     return ["93.184.216.34"]
