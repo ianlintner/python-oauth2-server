@@ -1027,4 +1027,41 @@ work improves on):
 to SQLite on every request (SQLite serializes writes), while
 `/oauth/introspect` only does a JWT decode plus a read-only row lookup.
 
+## Releases
+
+Releases are two-phase and never push directly to `main`:
+
+1. **Version bump PR.** Dispatch `.github/workflows/release-pr.yml` with a
+   version in PEP 440 form (`X.Y.Z`, or `X.Y.ZrcN`/`X.Y.ZaN`/`X.Y.ZbN`; leading
+   `v` accepted). With `dry_run: true` (the default) it only prints the diff to
+   the job summary. With `dry_run: false`
+   it creates `release/vX.Y.Z` from `main`, runs
+   `scripts/release/bump_version.py` (which updates `pyproject.toml`,
+   `__version__`, `uv.lock` and `CHANGELOG.md`), pushes **only** that branch,
+   opens a PR to `main` and dispatches `ci.yml` on the branch so the required
+   checks report on the exact PR head. GITHUB_TOKEN-created PRs do not start
+   `pull_request` workflows, hence that dispatch; `publish-image` is push-only
+   and does not run on the dispatched run.
+2. **Tag and publish.** After the bump PR is reviewed and merged through the
+   normal path, the owner dispatches the phase-2 release workflow from the
+   merged `main` commit. That workflow (ticket 2/3 of the release epic) tags
+   `vX.Y.Z` with `GITHUB_TOKEN` and publishes the versioned OCI image plus the
+   GitHub Release. Neither phase uses a PAT, admin bypass or direct push to a
+   protected branch.
+
+**Prerequisite (owner decision, not yet enabled):** this repository's Actions
+setting *Allow GitHub Actions to create and approve pull requests* is currently
+**false** and default workflow permissions are `read`. Phase 1 declares its own
+job permissions (`contents`, `pull-requests`, `actions`: write) but GitHub will
+still refuse the PR creation until that setting is enabled. Do not change it
+from an agent session. Until then use the fallback: run
+`uv run python scripts/release/bump_version.py X.Y.Z` locally, verify
+`uv lock --check` and `bash scripts/gate.sh`, then open the PR with the IkitClaw
+App — App-authored PRs trigger CI normally.
+
+`CHANGELOG.md` follows Keep a Changelog. The bump script refuses a version
+that is not strictly greater than the current one, a `vX.Y.Z` tag that already
+exists, a lockfile diff touching anything beyond the project's own version, or
+a `uv.lock` that fails `uv lock --check` afterwards.
+
 <!-- protections verification 2026-09-28T09:32:00Z -->
