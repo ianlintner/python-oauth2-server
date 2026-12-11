@@ -56,9 +56,10 @@
 # operations (C-06, contract c10e6d1): the 15 `stable` scenarios are claimed and
 # pass (runtime health/readiness/metrics/events + social-login security). The 12
 # `draft` scenarios are deferred by the runner, not deviations: 9 persistence
-# scenarios need a shared durable store / restart / multi-instance (out of cut,
-# see epic R-06), `ready-503-when-storage-unhealthy` needs the storage-fault SUT
-# capability (R-06 ticket 2), `callback-success-with-mock-idp` needs configurable
+# scenarios need a shared durable store / restart / multi-instance (out of
+# cut, see epic R-06). `ready-503-when-storage-unhealthy` now passes via the
+# `storage-fault` SUT capability (R-06 ticket 2, POST
+# /conformance/storage-fault); `callback-success-with-mock-idp` needs configurable
 # provider base URLs (R-06 ticket 3), and `post-login-redirect-validated` needs a
 # contract owner decision. The metrics scenarios read family names from
 # conformance/sut-config.operations.yaml (--sut-config in the CI loop). The
