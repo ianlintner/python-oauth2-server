@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version, X.Y.Z[-pre] (leading v accepted)"
+        description: "Release version, X.Y.Z[rcN|aN|bN] (leading v accepted)"
         required: true
         type: string
       dry_run:
@@ -56,8 +56,8 @@ jobs:
           import os, re, sys, subprocess
           raw = os.environ["VERSION_INPUT"]
           version = raw[1:] if raw.startswith("v") else raw
-          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?", version):
-              sys.exit(f"error: invalid version {raw!r}: expected X.Y.Z[-pre]")
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:(?:rc|a|b)\d+)?", version):
+              sys.exit(f"error: invalid version {raw!r}: expected X.Y.Z[rcN|aN|bN] (PEP 440)")
           tags = subprocess.run(
               ["git", "tag", "--list", f"v{version}"],
               capture_output=True, text=True, check=True,

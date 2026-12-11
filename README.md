@@ -1032,8 +1032,9 @@ to SQLite on every request (SQLite serializes writes), while
 Releases are two-phase and never push directly to `main`:
 
 1. **Version bump PR.** Dispatch `.github/workflows/release-pr.yml` with a
-   version (`X.Y.Z[-pre]`, leading `v` accepted). With `dry_run: true` (the
-   default) it only prints the diff to the job summary. With `dry_run: false`
+   version in PEP 440 form (`X.Y.Z`, or `X.Y.ZrcN`/`X.Y.ZaN`/`X.Y.ZbN`; leading
+   `v` accepted). With `dry_run: true` (the default) it only prints the diff to
+   the job summary. With `dry_run: false`
    it creates `release/vX.Y.Z` from `main`, runs
    `scripts/release/bump_version.py` (which updates `pyproject.toml`,
    `__version__`, `uv.lock` and `CHANGELOG.md`), pushes **only** that branch,

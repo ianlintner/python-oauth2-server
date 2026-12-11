@@ -3,7 +3,7 @@
 
 Usage::
 
-    uv run python scripts/release/bump_version.py X.Y.Z[-pre]
+    uv run python scripts/release/bump_version.py X.Y.Z[rcN|aN|bN]
 
 The script NEVER pushes to a branch, creates a tag or opens a PR.  It edits the
 working tree only, so the release-pr workflow (or a human using the App
@@ -19,11 +19,17 @@ It updates:
 * ``CHANGELOG.md``: promotes ``## [Unreleased]`` to a dated release section and
   inserts a fresh empty ``## [Unreleased]`` at the top.
 
-The version must be strictly greater than the current one (PEP 440 ordering via
-``packaging`` if available, a strict numeric-tuple fallback otherwise), must
-match ``X.Y.Z`` with an optional ``-pre`` suffix, and the tag ``v<version>``
-must not exist in the local clone.  A ``v`` prefix on the argument is accepted
-and stripped.
+The version must be strictly greater than the current one (PEP 440 ordering
+via a numeric-tuple key that orders prereleases below their final release),
+must match ``X.Y.Z`` with an optional PEP 440 prerelease suffix (``rcN``,
+``aN`` or ``bN``), and the tag ``v<version>`` must not exist in the local
+clone.  A ``v`` prefix on the argument is accepted and stripped.  PEP 440
+forms are required because uv canonicalizes the lockfile entry to them; using
+``-rc.1`` would leave pyproject/__version__ and uv.lock disagreeing.
+
+On failure after files are written, the working tree may be left dirty; the
+caller should inspect/restore it.  Preflight failures (bad version, existing
+tag, missing Unreleased heading) happen before any file is written.
 """
 
 from __future__ import annotations
@@ -35,23 +41,27 @@ import sys
 from datetime import date
 from pathlib import Path
 
-VERSION_RE = re.compile(r"^(?P<release>\d+\.\d+\.\d+)(?P<pre>-[0-9A-Za-z.\-]+)?$")
+# PEP 440 release + optional prerelease: 1.2.3, 1.2.3rc1, 1.2.3a2, 1.2.3b4
+VERSION_RE = re.compile(r"(?P<release>\d+\.\d+\.\d+)(?P<pre>(?:rc|a|b)\d+)?")
 PYPROJECT_VERSION_RE = re.compile(r'(?m)^(version\s*=\s*)"([^"]+)"')
 INIT_VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"\s*$', re.M)
 UNRELEASED_RE = re.compile(r"(?m)^##\s+\[Unreleased\]\s*$")
 
 
 class BumpError(RuntimeError):
-    """Raised for any preflight failure; no files are modified on this path."""
+    """Raised for preflight or post-bump validation failures."""
 
 
 def normalize_version(raw: str) -> str:
-    """Return a canonical ``X.Y.Z[-pre]`` string or raise ``BumpError``."""
+    """Return a canonical ``X.Y.Z[rcN|aN|bN]`` string or raise ``BumpError``."""
     if raw.startswith("v"):
         raw = raw[1:]
-    match = VERSION_RE.match(raw)
+    match = VERSION_RE.fullmatch(raw)
     if not match:
-        raise BumpError(f"invalid version {raw!r}: expected X.Y.Z[-pre]")
+        raise BumpError(
+            f"invalid version {raw!r}: expected X.Y.Z with optional PEP 440 "
+            "prerelease suffix (rcN, aN, bN)"
+        )
     # Reject leading zeros in the numeric components (e.g. 01.2.3).
     if any(part.startswith("0") and len(part) > 1 for part in match.group("release").split(".")):
         raise BumpError(f"invalid version {raw!r}: leading zeros in release numbers")
@@ -60,18 +70,15 @@ def normalize_version(raw: str) -> str:
 
 def _version_key(version: str) -> tuple:
     """A sortable key that orders prereleases below their final release."""
-    match = VERSION_RE.match(version)
+    match = VERSION_RE.fullmatch(version)
     assert match is not None
     release = tuple(int(p) for p in match.group("release").split("."))
     pre = match.group("pre")
     if pre is None:
-        return (release, 1, ())
-    # Only dotted numeric/dotted alphanumeric suffixes are meaningful here;
-    # turn them into a tuple of (is_number, value) pairs for comparison.
-    parts = []
-    for part in re.split(r"[.\-]", pre[1:]):
-        parts.append((0, int(part)) if part.isdigit() else (1, part))
-    return (release, 0, tuple(parts))
+        return (release, 1, 0)
+    kind = {"a": 0, "b": 1, "rc": 2}[pre.rstrip("0123456789")]
+    number = int(pre[len(pre.rstrip("0123456789")) :])
+    return (release, 0, kind, number)
 
 
 def _read_current_version(root: Path) -> str:
@@ -118,23 +125,18 @@ def _rewrite_init(root: Path, version: str) -> None:
     path.write_text(INIT_VERSION_RE.sub(f'__version__ = "{version}"', text, count=1))
 
 
-def _lock_project_version_lines(text: str) -> set[str]:
-    """Lines in uv.lock that hold the project's own version, never a dep's."""
-    result: set[str] = set()
+def _lock_project_version_indices(text: str) -> set[int]:
+    """Line indices (0-based) of the project's own version entries in uv.lock."""
+    result: set[int] = set()
     in_project = False
-    for line in text.splitlines():
+    for index, line in enumerate(text.splitlines()):
         stripped = line.strip()
         if stripped == 'name = "oauth2-server"':
             in_project = True
             continue
         if in_project:
             if stripped.startswith("version = "):
-                result.add(line)
-            elif stripped.startswith("source = ") or stripped.startswith("dependencies = ["):
-                # Keep scanning: `version` sits immediately after `name`,
-                # before `source`; dependencies start after it.
-                if stripped.startswith("dependencies = ["):
-                    in_project = False
+                result.add(index)
             elif stripped.startswith("["):
                 in_project = False
     return result
@@ -146,17 +148,15 @@ def _check_lock_diff(before: str, after: str) -> None:
     after_lines = after.splitlines()
     if len(before_lines) != len(after_lines):
         raise BumpError("uv.lock line count changed: unexpected dependency re-resolution")
-    allowed = _lock_project_version_lines(before)
-    diff = [
-        (i, old, new) for i, (old, new) in enumerate(zip(before_lines, after_lines)) if old != new
-    ]
-    for i, old, new in diff:
-        if old not in allowed:
+    allowed_indices = _lock_project_version_indices(before)
+    changed = [i for i, (old, new) in enumerate(zip(before_lines, after_lines)) if old != new]
+    for i in changed:
+        if i not in allowed_indices:
             raise BumpError(
                 "uv.lock changed a dependency line, not just the project version: "
-                f"line {i + 1}: {old!r} -> {new!r}"
+                f"line {i + 1}: {before_lines[i]!r} -> {after_lines[i]!r}"
             )
-    if not any(new.strip().startswith("version = ") for _, _, new in diff):
+    if not changed:
         raise BumpError("uv.lock did not update the project version")
 
 
@@ -186,6 +186,10 @@ def _promote_changelog(root: Path, version: str, today: str) -> None:
     path.write_text(text[: heading.start()] + promoted)
 
 
+def _default_uv_runner(args: list[str], cwd: Path):
+    return subprocess.run(args, cwd=cwd, check=True)
+
+
 def bump(
     root: Path,
     raw_version: str,
@@ -194,7 +198,11 @@ def bump(
     existing_tags: set[str] | None = None,
     today: str | None = None,
 ) -> str:
-    """Apply the bump to ``root`` and return the normalized version."""
+    """Apply the bump to ``root`` and return the normalized version.
+
+    ``uv_runner`` is injectable for tests; when None the real ``uv`` binary is
+    used for both ``uv lock`` and the post-bump ``uv lock --check``.
+    """
     version = normalize_version(raw_version)
     current = _read_current_version(root)
     if _version_key(version) <= _version_key(current):
@@ -212,18 +220,18 @@ def bump(
     _rewrite_pyproject(root, version)
     _rewrite_init(root, version)
 
-    if uv_runner is None:
-        uv_runner = lambda args, cwd: subprocess.run(args, cwd=cwd, check=True)  # noqa: E731
-    result = uv_runner(["uv", "lock"], cwd=root)
+    injected = uv_runner is not None
+    runner = uv_runner if injected else _default_uv_runner
+    result = runner(["uv", "lock"], cwd=root)
     if getattr(result, "returncode", 0) != 0:
         raise BumpError("uv lock failed")
     lock_after = lock_path.read_text()
     _check_lock_diff(lock_before, lock_after)
 
     # In production, `uv lock --check` must be a no-op after the bump.
-    # Test runners inject only the `uv lock` call; the lock-diff guard above
-    # proves the same invariant without shelling out.
-    if uv_runner is None:
+    # Tests inject only the `uv lock` call; the lock-diff guard above proves
+    # the same invariant without shelling out.
+    if not injected:
         check = subprocess.run(
             ["uv", "lock", "--check"], cwd=root, check=True, capture_output=True, text=True
         )
@@ -249,7 +257,7 @@ def _local_tags(root: Path) -> set[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("version", help="X.Y.Z[-pre], optional leading v")
+    parser.add_argument("version", help="X.Y.Z with optional PEP 440 prerelease (rcN, aN, bN)")
     parser.add_argument(
         "--repo-root",
         type=Path,
@@ -259,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         version = bump(args.repo_root, args.version, existing_tags=_local_tags(args.repo_root))
-    except (BumpError, OSError) as exc:
+    except (BumpError, OSError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"Bumped to {version}; review the diff, then commit to release/v{version}.")
