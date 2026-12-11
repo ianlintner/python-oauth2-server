@@ -93,9 +93,12 @@ jobs:
         run: uv run python scripts/release/bump_version.py "$VERSION"
 
       - name: Show diff in job summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           {
-            echo "### Release ${{ steps.version.outputs.version }} (dry run: ${{ inputs.dry_run }})"
+            echo "### Release $VERSION (dry run: $DRY_RUN)"
             echo
             echo '```diff'
             git --no-pager diff --stat
