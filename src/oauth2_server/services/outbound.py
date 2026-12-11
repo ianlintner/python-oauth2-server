@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -124,6 +124,70 @@ async def post_to_public_https_target(
         extensions={"sni_hostname": sni_host},
         follow_redirects=False,
     )
+
+
+async def get_from_social_endpoint(
+    http_client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    allow_insecure: bool,
+) -> httpx.Response:
+    """GET a configured social-provider endpoint through the outbound guard.
+
+    Public https endpoints go through the resolve-then-pin path (same as JWKS
+    fetches). A loopback http endpoint is admitted only with `allow_insecure`,
+    which the Config derives exclusively from conformance mode / test env; no
+    other non-public or plaintext target can reach a provider fetch.
+    """
+    if url.startswith("https://"):
+        pinned_url, pinned_headers, sni_host = await _pinned_url(http_client, url)
+        return await http_client.get(
+            pinned_url,
+            headers={**headers, **pinned_headers},
+            extensions={"sni_hostname": sni_host},
+            follow_redirects=False,
+        )
+    if allow_insecure and _is_loopback_http(url):
+        return await http_client.get(url, headers=headers, follow_redirects=False)
+    raise OutboundTargetError(
+        "social provider endpoint is not an allowed https or loopback-test target"
+    )
+
+
+async def post_to_social_endpoint(
+    http_client: httpx.AsyncClient,
+    url: str,
+    *,
+    data: dict[str, str],
+    headers: dict[str, str],
+    allow_insecure: bool,
+) -> httpx.Response:
+    """POST a configured social-provider token endpoint through the guard."""
+    if url.startswith("https://"):
+        return await post_to_public_https_target(
+            http_client,
+            url,
+            content=urlencode(data),
+            headers={"content-type": "application/x-www-form-urlencoded", **headers},
+        )
+    if allow_insecure and _is_loopback_http(url):
+        return await http_client.post(url, data=data, headers=headers, follow_redirects=False)
+    raise OutboundTargetError(
+        "social provider endpoint is not an allowed https or loopback-test target"
+    )
+
+
+def _is_loopback_http(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    return parsed.hostname in ("localhost", "127.0.0.1", "::1", "[::1]")
 
 
 async def stream_from_public_https_target(

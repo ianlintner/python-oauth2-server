@@ -23,11 +23,17 @@ import base64
 import hashlib
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 import httpx
+
+from oauth2_server.services.outbound import (
+    OutboundTargetError,
+    get_from_social_endpoint,
+    post_to_social_endpoint,
+)
 
 if TYPE_CHECKING:
     from oauth2_server.config import Config
@@ -80,6 +86,13 @@ class ProviderRuntimeConfig:
     userinfo_url: str
     scope: str
     pkce: bool
+    # True only when the operator explicitly enabled loopback/http provider
+    # endpoints (conformance mode or test env). Never a production default.
+    allow_insecure_provider_endpoints: bool = False
+    # True when any of this provider's endpoints came from an env override;
+    # only overridden endpoints are routed through the outbound guard. The
+    # historic hard-coded defaults keep their long-standing client behaviour.
+    endpoints_overridden: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,7 +124,37 @@ def _redirect_uri(config: Config, provider: str, configured: str | None) -> str:
     return configured or f"{config.issuer}/auth/callback/{provider}"
 
 
+def _social_guard_flag(config: Config) -> bool:
+    """Explicit allow flag for loopback/http provider endpoints."""
+    return getattr(config, "social_endpoints_allow_insecure", False)
+
+
+def _with_guard_flag(
+    rc: ProviderRuntimeConfig | None, config: Config
+) -> ProviderRuntimeConfig | None:
+    if rc is None:
+        return None
+    overridden = any(
+        getattr(config, f"{rc.provider}_{suffix}") is not None
+        for suffix in ("auth_url", "token_url", "userinfo_url")
+    )
+    rc = social_runtime_with_guard(rc, _social_guard_flag(config))
+    return replace(rc, endpoints_overridden=overridden)
+
+
+def social_runtime_with_guard(
+    rc: ProviderRuntimeConfig, allow_insecure: bool
+) -> ProviderRuntimeConfig:
+    """Return a runtime config carrying the explicit outbound-guard flag."""
+    return replace(rc, allow_insecure_provider_endpoints=allow_insecure)
+
+
 def resolve_provider_config(config: Config, provider: str) -> ProviderRuntimeConfig | None:
+    """Public entry point: resolved config with the outbound flag attached."""
+    return _with_guard_flag(_resolve_provider_config_base(config, provider), config)
+
+
+def _resolve_provider_config_base(config: Config, provider: str) -> ProviderRuntimeConfig | None:
     """Build the runtime OAuth config for `provider`, or `None` when it
     isn't configured. A provider is configured iff both its `_client_id`
     and `_client_secret` are set (Rust parity — see config.py's module
@@ -130,9 +173,10 @@ def resolve_provider_config(config: Config, provider: str) -> ProviderRuntimeCon
             client_id=config.google_client_id,
             client_secret=config.google_client_secret,
             redirect_uri=_redirect_uri(config, "google", config.google_redirect_uri),
-            authorize_url="https://accounts.google.com/o/oauth2/v2/auth",
-            token_url="https://oauth2.googleapis.com/token",
-            userinfo_url="https://www.googleapis.com/oauth2/v2/userinfo",
+            authorize_url=config.google_auth_url or "https://accounts.google.com/o/oauth2/v2/auth",
+            token_url=config.google_token_url or "https://oauth2.googleapis.com/token",
+            userinfo_url=config.google_userinfo_url
+            or "https://www.googleapis.com/oauth2/v2/userinfo",
             scope="openid email profile",
             pkce=True,
         )
@@ -146,9 +190,11 @@ def resolve_provider_config(config: Config, provider: str) -> ProviderRuntimeCon
             client_id=config.microsoft_client_id,
             client_secret=config.microsoft_client_secret,
             redirect_uri=_redirect_uri(config, "microsoft", config.microsoft_redirect_uri),
-            authorize_url=f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
-            token_url=f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
-            userinfo_url="https://graph.microsoft.com/v1.0/me",
+            authorize_url=config.microsoft_auth_url
+            or f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
+            token_url=config.microsoft_token_url
+            or f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+            userinfo_url=config.microsoft_userinfo_url or "https://graph.microsoft.com/v1.0/me",
             scope="openid email profile",
             pkce=False,
         )
@@ -161,9 +207,9 @@ def resolve_provider_config(config: Config, provider: str) -> ProviderRuntimeCon
             client_id=config.github_client_id,
             client_secret=config.github_client_secret,
             redirect_uri=_redirect_uri(config, "github", config.github_redirect_uri),
-            authorize_url="https://github.com/login/oauth/authorize",
-            token_url="https://github.com/login/oauth/access_token",
-            userinfo_url="https://api.github.com/user",
+            authorize_url=config.github_auth_url or "https://github.com/login/oauth/authorize",
+            token_url=config.github_token_url or "https://github.com/login/oauth/access_token",
+            userinfo_url=config.github_userinfo_url or "https://api.github.com/user",
             scope="user:email",
             pkce=False,
         )
@@ -185,9 +231,11 @@ def resolve_provider_config(config: Config, provider: str) -> ProviderRuntimeCon
             client_id=client_id,
             client_secret=client_secret,
             redirect_uri=_redirect_uri(config, "azure", redirect),
-            authorize_url=f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
-            token_url=f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
-            userinfo_url="https://graph.microsoft.com/v1.0/me",
+            authorize_url=config.azure_auth_url
+            or f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
+            token_url=config.azure_token_url
+            or f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+            userinfo_url=config.azure_userinfo_url or "https://graph.microsoft.com/v1.0/me",
             scope="openid email profile",
             pkce=False,
         )
@@ -230,6 +278,26 @@ def build_authorize_url(rc: ProviderRuntimeConfig, state: str, code_challenge: s
 # ---------------------------------------------------------------------------
 
 
+async def _provider_post(
+    http_client: httpx.AsyncClient,
+    rc: ProviderRuntimeConfig,
+    url: str,
+    *,
+    data: dict[str, str],
+    headers: dict[str, str],
+) -> httpx.Response:
+    """POST to a provider endpoint; overridden endpoints go through the guard."""
+    if not rc.endpoints_overridden:
+        return await http_client.post(url, data=data, headers=headers)
+    return await post_to_social_endpoint(
+        http_client,
+        url,
+        data=data,
+        headers=headers,
+        allow_insecure=rc.allow_insecure_provider_endpoints,
+    )
+
+
 async def exchange_code(
     http_client: httpx.AsyncClient,
     rc: ProviderRuntimeConfig,
@@ -251,8 +319,8 @@ async def exchange_code(
         data["code_verifier"] = pkce_verifier
     headers = {"Accept": "application/json"}
     try:
-        response = await http_client.post(rc.token_url, data=data, headers=headers)
-    except httpx.HTTPError as exc:
+        response = await _provider_post(http_client, rc, rc.token_url, data=data, headers=headers)
+    except (httpx.HTTPError, OutboundTargetError) as exc:
         raise ProviderError(f"token exchange request failed: {exc}") from exc
     if response.status_code != 200:
         # Never surface the provider's response body: it can contain tokens,
@@ -274,10 +342,20 @@ async def exchange_code(
 # ---------------------------------------------------------------------------
 
 
-async def _get_json(http_client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> Any:
+async def _get_json(
+    http_client: httpx.AsyncClient, rc: ProviderRuntimeConfig, url: str, headers: dict[str, str]
+) -> Any:
     try:
-        response = await http_client.get(url, headers=headers)
-    except httpx.HTTPError as exc:
+        if not rc.endpoints_overridden:
+            response = await http_client.get(url, headers=headers)
+        else:
+            response = await get_from_social_endpoint(
+                http_client,
+                url,
+                headers=headers,
+                allow_insecure=rc.allow_insecure_provider_endpoints,
+            )
+    except (httpx.HTTPError, OutboundTargetError) as exc:
         raise ProviderError(f"userinfo request failed: {exc}") from exc
     if response.status_code != 200:
         # Same rule as the token endpoint: the status is safe, the body is not.
@@ -292,9 +370,11 @@ async def _fetch_google_userinfo(
     http_client: httpx.AsyncClient, rc: ProviderRuntimeConfig, access_token: str
 ) -> SocialUserInfo:
     data = await _get_json(
-        http_client, rc.userinfo_url, {"Authorization": f"Bearer {access_token}"}
+        http_client, rc, rc.userinfo_url, {"Authorization": f"Bearer {access_token}"}
     )
-    user_id = data.get("id") if isinstance(data, dict) else None
+    # Google's v2 userinfo returns `id`; the contract's mock IdP returns the
+    # OIDC-standard `sub`. Accept both, never weakening the verified-email gate.
+    user_id = (data.get("id") or data.get("sub")) if isinstance(data, dict) else None
     email = data.get("email") if isinstance(data, dict) else None
     if not user_id or not email:
         raise ProviderError("Google userinfo response missing id or email")
@@ -302,9 +382,13 @@ async def _fetch_google_userinfo(
     # grant admin through OAUTH2_ADMIN_EMAILS (routes/admin/guard.py) — an
     # unverified email would let an attacker who merely CLAIMS an
     # allowlisted address to Google self-provision an admin session. The
-    # userinfo v2 endpoint reliably includes `verified_email`; require it
-    # true (missing/false both fail closed).
-    if data.get("verified_email") is not True:
+    # userinfo v2 endpoint reliably includes `verified_email`; the runner's
+    # mock IdP uses the OIDC-standard `email_verified`. Both are explicit
+    # provider assertions; missing/false in either form fails closed.
+    verified = (
+        data.get("verified_email", data.get("email_verified")) if isinstance(data, dict) else None
+    )
+    if verified is not True:
         raise ProviderError("Google email not verified")
     return SocialUserInfo(
         provider="google",
@@ -321,7 +405,7 @@ async def _fetch_microsoft_userinfo(
     http_client: httpx.AsyncClient, rc: ProviderRuntimeConfig, access_token: str
 ) -> SocialUserInfo:
     data = await _get_json(
-        http_client, rc.userinfo_url, {"Authorization": f"Bearer {access_token}"}
+        http_client, rc, rc.userinfo_url, {"Authorization": f"Bearer {access_token}"}
     )
     user_id = data.get("id") if isinstance(data, dict) else None
     # Microsoft Graph's `/me` has no `email` field guaranteed populated —
@@ -354,8 +438,10 @@ async def _fetch_github_userinfo(
     http_client: httpx.AsyncClient, rc: ProviderRuntimeConfig, access_token: str
 ) -> SocialUserInfo:
     headers = {"Authorization": f"Bearer {access_token}", "User-Agent": _GITHUB_USER_AGENT}
-    data = await _get_json(http_client, rc.userinfo_url, headers)
+    data = await _get_json(http_client, rc, rc.userinfo_url, headers)
     user_id = data.get("id") if isinstance(data, dict) else None
+    if user_id is None:
+        user_id = data.get("sub") if isinstance(data, dict) else None
     if user_id is None:
         raise ProviderError("GitHub userinfo response missing id")
 
@@ -369,19 +455,35 @@ async def _fetch_github_userinfo(
     # both `primary` AND `verified` — a user with only an unverified primary
     # (or no primary at all) cannot provision (falls through to the
     # existing "No email found" 400).
-    emails = await _get_json(http_client, _GITHUB_EMAILS_URL, headers)
-    primary = None
-    if isinstance(emails, list):
-        primary = next(
-            (
-                e.get("email")
-                for e in emails
-                if isinstance(e, dict) and e.get("primary") and e.get("verified")
-            ),
-            None,
+    # With an overridden userinfo endpoint (the runner-owned mock IdP in
+    # conformance mode) there is no separate `/user/emails` endpoint: the
+    # provider's userinfo document carries the email and verification flag.
+    # Accept it only when it explicitly asserts verification, preserving the
+    # fail-closed default for real GitHub deployments.
+    if rc.userinfo_url != "https://api.github.com/user":
+        email = data.get("email") if isinstance(data, dict) else None
+        verified = (
+            data.get("email_verified", data.get("verified_email"))
+            if isinstance(data, dict)
+            else None
         )
-    if not primary:
-        raise ProviderError("No email found")
+        if not email or verified is not True:
+            raise ProviderError("No email found")
+        primary = email
+    else:
+        emails = await _get_json(http_client, rc, _GITHUB_EMAILS_URL, headers)
+        primary = None
+        if isinstance(emails, list):
+            primary = next(
+                (
+                    e.get("email")
+                    for e in emails
+                    if isinstance(e, dict) and e.get("primary") and e.get("verified")
+                ),
+                None,
+            )
+        if not primary:
+            raise ProviderError("No email found")
 
     return SocialUserInfo(
         provider="github",

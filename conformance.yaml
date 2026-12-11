@@ -59,9 +59,10 @@
 # scenarios need a shared durable store / restart / multi-instance (out of
 # cut, see epic R-06). `ready-503-when-storage-unhealthy` now passes via the
 # `storage-fault` SUT capability (R-06 ticket 2, POST
-# /conformance/storage-fault); `callback-success-with-mock-idp` needs configurable
-# provider base URLs (R-06 ticket 3), and `post-login-redirect-validated` needs a
-# contract owner decision. The metrics scenarios read family names from
+# /conformance/storage-fault); `callback-success-with-mock-idp` passes via
+# `provider-base-url-configurable` (R-06 ticket 3, per-provider endpoint overrides
+# pointed at the runner-owned mock IdP in CI); only `post-login-redirect-validated`
+# needs a contract owner decision. The metrics scenarios read family names from
 # conformance/sut-config.operations.yaml (--sut-config in the CI loop). The
 # `docs/PHASE2-BACKLOG.md` "Accepted divergences" are deliberate Rust-vs-Python
 # differences; none is asserted by a claimed stable scenario at c10e6d1, so no

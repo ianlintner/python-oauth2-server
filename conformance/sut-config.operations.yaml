@@ -5,6 +5,11 @@
 # names (src/oauth2_server/services/metrics.py), so the map is identical here.
 # Failure to bind any of these variables makes the runner's metric scenarios
 # fail closed, never silently pass.
+# `callback-success-with-mock-idp` (contract §7.10) needs the runner-owned
+# loopback IdP; its origin is read by scripts/mock_idp_origin.py and injected
+# into the SUT's Google endpoint overrides by the CI conformance job.
+mockIdp:
+  origin: http://127.0.0.1:8098
 metrics:
   requestsTotal: oauth2_server_http_requests_total
   requestsByStatusClass: oauth2_server_http_requests_by_class_total
