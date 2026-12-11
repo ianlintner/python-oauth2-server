@@ -52,6 +52,15 @@ async def health() -> ORJSONResponse:
 @router.get("/ready")
 async def ready(request: Request) -> Response:
     storage = request.app.state.storage
+    # Contract 7.9 (conformance-only `storage-fault`): the SUT's own readiness
+    # probe must observe the injected failure. The toggle lives on app.state,
+    # so it is process-local and resets when a new app is built. /health stays
+    # 200 so the runner's readiness polling remains usable.
+    if getattr(request.app.state, "storage_fault", False):
+        logger.warning("readiness check failed: injected storage fault")
+        return ORJSONResponse(
+            {"status": "unavailable", "checks": {"database": "unhealthy"}}, status_code=503
+        )
     try:
         await storage.healthcheck()
     except Exception:
