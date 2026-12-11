@@ -11,10 +11,8 @@ name: Release
 #   release -> render notes with the real digest and create the tag + GitHub
 #              Release via `gh release create --target <verified SHA>`
 #
-# This workflow NEVER writes to a branch. No step below runs `git push` or
-# `git commit`. It uses GITHUB_TOKEN only; no PAT, no bypass, no secrets
-# beyond the token. Tags are not ruleset-protected, so contents:write is
-# sufficient for `gh release create` to create the tag.
+# This workflow NEVER writes to a branch. No step below pushes or commits
+# to any ref; only the image registry and the Release/tag are written.
 
 on:
   workflow_dispatch:
@@ -80,12 +78,31 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Source SHA: $sha" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Check out the exact source SHA
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.source.outputs.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+      # NOTE: we deliberately do NOT `actions/checkout` the release SHA.
+      # A workflow_dispatch `sha` input is attacker-controlled input to
+      # CodeQL; checking out an arbitrary ref into a job with a write-capable
+      # token is flagged as untrusted-code checkout. Instead we stay on the
+      # trusted default branch and read files at the verified SHA with
+      # `git show`, after `git merge-base --is-ancestor` proved that SHA is on
+      # main's first-parent history.
+
+      - name: Extract release files at the exact SHA
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Fail closed if any required file does not exist at that commit.
+          git cat-file -e "$SOURCE_SHA:pyproject.toml"
+          git cat-file -e "$SOURCE_SHA:src/oauth2_server/__init__.py"
+          git cat-file -e "$SOURCE_SHA:CHANGELOG.md"
+          git show "$SOURCE_SHA:pyproject.toml" > verified-pyproject.toml
+          git show "$SOURCE_SHA:src/oauth2_server/__init__.py" > verified-init.py
+          git show "$SOURCE_SHA:CHANGELOG.md" > verified-CHANGELOG.md
+          # verify_gate.py reads these three names from --repo-root.
+          mkdir -p verified-tree/src/oauth2_server
+          cp verified-pyproject.toml verified-tree/pyproject.toml
+          cp verified-init.py verified-tree/src/oauth2_server/__init__.py
+          cp verified-CHANGELOG.md verified-tree/CHANGELOG.md
 
       - name: Collect check runs for the exact SHA (paginated)
         env:
@@ -113,12 +130,17 @@ jobs:
 
       - name: Apply fail-closed release gate
         id: gate
+        # All untrusted input reaches the script via env, never via a
+        # `${{ ... }}` expression inside `run:` (zizmor/Semgrep safe).
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           python3 scripts/release/verify_gate.py \
-            --repo-root . \
-            --version '${{ inputs.version }}' \
-            --sha '${{ steps.source.outputs.sha }}' \
+            --repo-root verified-tree \
+            --version "$INPUT_VERSION" \
+            --sha "$SOURCE_SHA" \
             --check-runs check-runs.json \
             --tags-file tags.txt \
             --releases-file releases.txt \
@@ -128,8 +150,8 @@ jobs:
           {
             echo "### Release gate passed"
             echo
-            echo "- Requested version: ${{ inputs.version }}"
-            echo "- Source SHA: ${{ steps.source.outputs.sha }}"
+            echo "- Requested version: $INPUT_VERSION"
+            echo "- Source SHA: $SOURCE_SHA"
             echo "- Required checks: gate, db-tests, conformance (success on exact SHA)"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -148,12 +170,24 @@ jobs:
       SHA: ${{ needs.verify.outputs.sha }}
 
     steps:
-      - name: Check out the verified SHA
+      - name: Check out trusted default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.SHA }}
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Materialize the verified source tree
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Build from a tree extracted from the already-verified SHA, not
+          # from an arbitrary checkout ref (CodeQL untrusted-checkout 202).
+          git cat-file -e "$SHA^{commit}"
+          mkdir -p release-src
+          git archive "$SHA" | tar -x -C release-src
+          test -f release-src/Dockerfile
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -169,7 +203,7 @@ jobs:
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          context: release-src
           push: true
           # `latest` is intentionally absent: main CI owns it.
           tags: |
@@ -181,8 +215,9 @@ jobs:
             org.opencontainers.image.revision=${{ env.SHA }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No `type=gha` cache keys at all: a release build must not read
+          # from a cache shared with untrusted runs (CodeQL 200/201). Fresh
+          # build from the verified SHA only.
 
       - name: Read the pushed digest back from the registry
         env:
@@ -216,12 +251,21 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
     steps:
-      - name: Check out the verified SHA
+      - name: Check out trusted default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.SHA }}
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: true
+
+      - name: Extract CHANGELOG at the verified SHA
+        env:
+          SOURCE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "$SOURCE_SHA:CHANGELOG.md"
+          mkdir -p verified-tree
+          git show "$SOURCE_SHA:CHANGELOG.md" > verified-tree/CHANGELOG.md
 
       - name: Re-check tag and release are still absent
         env:
@@ -248,7 +292,7 @@ jobs:
           # The full D4 gate ran in `verify`; this only re-renders notes with
           # the digest actually read back from the registry by `publish`.
           python3 scripts/release/verify_gate.py \
-            --repo-root . \
+            --repo-root verified-tree \
             --version "$VERSION" \
             --sha "$SHA" \
             --ancestor true \
