@@ -11,6 +11,8 @@ Implemented capabilities (advertised verbatim at `GET /conformance/capabilities`
 * `dpop-nonce-mode`   — `POST /conformance/dpop-nonce`     (`DpopNonceIssuer.require_all`)
 * `storage-fault`     — `POST /conformance/storage-fault` (`app.state.storage_fault`; `/ready`)
 
+* `provider-base-url-configurable` — per-provider endpoint overrides (`OAUTH2_<PROVIDER>_{AUTH,TOKEN,USERINFO}_URL`); conformance/test only for loopback http.
+
 Not implemented, therefore not advertised: `restart`, `multi-instance`, `mtls`.
 """
 
@@ -24,7 +26,12 @@ from fastapi.responses import ORJSONResponse
 from oauth2_server import clock
 
 INTERFACE_VERSION = 2
-CAPABILITIES = ["test-clock", "dpop-nonce-mode", "storage-fault"]
+CAPABILITIES = [
+    "test-clock",
+    "dpop-nonce-mode",
+    "storage-fault",
+    "provider-base-url-configurable",
+]
 
 router = APIRouter(prefix="/conformance", tags=["conformance"])
 

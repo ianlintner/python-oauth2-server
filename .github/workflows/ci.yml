@@ -133,13 +133,34 @@ jobs:
           # exhaust it and 429 later scenarios (token-lifecycle.revocation.
           # wrong-secret). Each profile runs against a clean process seeded
           # from the same contract seed.
+          # The `operations` profile points the SUT's Google endpoints at the
+          # runner-owned mock IdP (contract §7.10). The origin comes from the
+          # runner --sut-config so both sides agree without a second constant.
+          mock_origin=""
+          if [ -f "$GITHUB_WORKSPACE/conformance/sut-config.operations.yaml" ]; then
+            mock_origin="$(uv run python scripts/mock_idp_origin.py "$GITHUB_WORKSPACE/conformance/sut-config.operations.yaml")"
+          fi
           start_sut() {
+            provider_endpoint_env=()
+            if [ "$1" = operations ] && [ -n "$mock_origin" ]; then
+              case "$mock_origin" in
+                http://127.0.0.1:*|http://localhost:*) ;;
+                *) echo "mock IdP origin must be a loopback http origin" >&2; exit 1 ;;
+              esac
+              provider_endpoint_env=(
+                OAUTH2_GOOGLE_AUTH_URL="$mock_origin/authorize"
+                OAUTH2_GOOGLE_TOKEN_URL="$mock_origin/token"
+                OAUTH2_GOOGLE_USERINFO_URL="$mock_origin/userinfo"
+              )
+            fi
+            env \
             OAUTH2_CONFORMANCE_MODE=1 \
             OAUTH2_CONFORMANCE_SEED="$CONTRACT/examples/seed.yaml" \
             OAUTH2_ENV=test \
             OAUTH2_JWT_SECRET=conformance-ci-secret-0123456789abcdef \
             OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client \
             OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret \
+            "${provider_endpoint_env[@]}" \
             uv run python -m oauth2_server > "sut-$1.log" 2>&1 &
             SUT=$!
             ready=0

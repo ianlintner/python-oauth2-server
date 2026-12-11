@@ -278,6 +278,7 @@ All are `OAUTH2_`-prefixed (see `src/oauth2_server/config.py` for the full `Conf
 | `OAUTH2_AZURE_TENANT_ID` | `common` | Tenant segment used for the Azure login/callback flow, independent of the Microsoft tenant. |
 | `OAUTH2_OKTA_CLIENT_ID` / `OAUTH2_OKTA_CLIENT_SECRET` / `OAUTH2_OKTA_REDIRECT_URI` | unset | Accepted for forward-compat only — `GET /auth/login/okta` always 503s ("Okta login not yet implemented", Rust parity stub). |
 | `OAUTH2_AUTH0_CLIENT_ID` / `OAUTH2_AUTH0_CLIENT_SECRET` / `OAUTH2_AUTH0_REDIRECT_URI` | unset | Accepted for forward-compat only — `GET /auth/login/auth0` always 503s ("Auth0 login not yet implemented", Rust parity stub). |
+| `OAUTH2_{GOOGLE,MICROSOFT,GITHUB,AZURE}_{AUTH,TOKEN,USERINFO}_URL` | unset | Per-provider endpoint overrides (contract §4.1/§7.10). Unset keeps the historic provider URLs; set values must be absolute http(s) URLs with no credentials, query or fragment. Overridden endpoints pass through the outbound guard (resolve-then-pin for public https). **Security:** plaintext `http` is accepted only for loopback hosts and only with `OAUTH2_CONFORMANCE_MODE=1` or `OAUTH2_ENV=test` — production configuration is refused at startup. Overriding a provider endpoint is a trust decision: the server sends the authorization code and client secret to that host. |
 
 ### Single-process state caveats (Phase 3c additions)
 

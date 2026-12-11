@@ -6,6 +6,7 @@ Mirrors `crates/oauth2-config/src/lib.rs::ServerConfig`.
 from __future__ import annotations
 
 import ipaddress
+import os
 from typing import Annotated
 from urllib.parse import urlsplit
 
@@ -203,17 +204,34 @@ class Config(BaseSettings):
     google_client_id: str | None = None
     google_client_secret: str | None = None
     google_redirect_uri: str | None = None
+    # Per-provider endpoint overrides (contract §4.1 / §7.10, TS T-06 #66).
+    # When unset, services/social.py uses its historic provider URLs. When set,
+    # each is an absolute http(s) URL; http is accepted ONLY for loopback hosts
+    # and only in conformance mode or `OAUTH2_ENV=test` (see the validator
+    # below). This is a sensitive config surface: see the PR body.
+    google_auth_url: str | None = None
+    google_token_url: str | None = None
+    google_userinfo_url: str | None = None
     microsoft_client_id: str | None = None
     microsoft_client_secret: str | None = None
     microsoft_redirect_uri: str | None = None
     microsoft_tenant_id: str = "common"
+    microsoft_auth_url: str | None = None
+    microsoft_token_url: str | None = None
+    microsoft_userinfo_url: str | None = None
     github_client_id: str | None = None
     github_client_secret: str | None = None
     github_redirect_uri: str | None = None
+    github_auth_url: str | None = None
+    github_token_url: str | None = None
+    github_userinfo_url: str | None = None
     azure_client_id: str | None = None
     azure_client_secret: str | None = None
     azure_redirect_uri: str | None = None
     azure_tenant_id: str = "common"
+    azure_auth_url: str | None = None
+    azure_token_url: str | None = None
+    azure_userinfo_url: str | None = None
     okta_client_id: str | None = None
     okta_client_secret: str | None = None
     okta_redirect_uri: str | None = None
@@ -372,6 +390,58 @@ class Config(BaseSettings):
         if self.id_token_alg is None:
             self.id_token_alg = "RS256" if self.id_token_private_key_pem else "HS256"
         return self
+
+    @model_validator(mode="after")
+    def _validate_social_endpoint_urls(self) -> Config:
+        """Social-provider endpoint overrides are a sensitive config surface.
+
+        Every override must be an absolute http(s) URL without credentials,
+        query or fragment. `http` is accepted only for loopback hosts and only
+        in conformance mode (`OAUTH2_CONFORMANCE_MODE=1`) or a known test
+        environment (`OAUTH2_ENV=test`), so the runner's mock IdP works while
+        production can never be pointed at a plaintext or internal endpoint.
+        """
+        insecure_ok = self.social_endpoints_allow_insecure
+        for name in (
+            "google", "microsoft", "github", "azure",
+        ):
+            for suffix in ("auth_url", "token_url", "userinfo_url"):
+                field = f"{name}_{suffix}"
+                value = getattr(self, field)
+                if value is None:
+                    continue
+                try:
+                    parts = urlsplit(value)
+                except ValueError as exc:
+                    raise ValueError(f"{field} must be an absolute http(s) URL") from exc
+                if parts.scheme not in ("http", "https") or not parts.hostname:
+                    raise ValueError(f"{field} must be an absolute http(s) URL")
+                if parts.username is not None or parts.password is not None:
+                    raise ValueError(f"{field} must not carry credentials")
+                if parts.query or parts.fragment:
+                    raise ValueError(f"{field} must not carry a query or fragment")
+                if parts.scheme == "http" and not (
+                    insecure_ok
+                    and parts.hostname in ("localhost", "127.0.0.1", "::1", "[::1]")
+                ):
+                    raise ValueError(
+                        f"{field} must use https (loopback http is allowed only "
+                        "in conformance mode or test environment)"
+                    )
+        return self
+
+    @property
+    def social_endpoints_allow_insecure(self) -> bool:
+        """Whether loopback/http social-provider overrides may be used.
+
+        Derived from the process environment because conformance mode is
+        resolved after `Config()` in `app.build()`; both switches are explicit
+        operator/test-harness choices, never production defaults.
+        """
+        if os.environ.get("OAUTH2_CONFORMANCE_MODE", "").strip() == "1":
+            return True
+        environment = os.environ.get("OAUTH2_ENV", "").strip().lower()
+        return environment in ("test", "development", "dev", "local")
 
     def validate_for_production(self) -> None:
         if len(self.jwt_secret) < 32 or self.jwt_secret in _INSECURE_JWT_SECRETS:
