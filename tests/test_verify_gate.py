@@ -18,6 +18,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "release" / "verify_gate.py"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 REQUIRED_CHECKS = ("gate", "db-tests", "conformance")
+TRUSTED_RUN = {
+    "name": "CI",
+    "event": "push",
+    "head_branch": "main",
+    "head_sha": SHA,
+    "status": "completed",
+    "conclusion": "success",
+    "id": 1,
+}
+
+
+def workflow_runs(**overrides):
+    run = dict(TRUSTED_RUN)
+    run.update(overrides)
+    return [run]
 
 
 @pytest.fixture(scope="module")
@@ -90,7 +105,16 @@ def files():
 
 
 def verify(
-    gate, files, version="0.1.0", *, runs=None, tags=(), releases=(), sha=SHA, ancestor=True
+    gate,
+    files,
+    version="0.1.0",
+    *,
+    runs=None,
+    tags=(),
+    releases=(),
+    sha=SHA,
+    ancestor=True,
+    runs_evidence=None,
 ):
     return gate.verify(
         version=version,
@@ -99,6 +123,7 @@ def verify(
         init=files["__init__.py"],
         changelog=files["CHANGELOG.md"],
         check_runs=runs if runs is not None else check_runs(),
+        workflow_runs=workflow_runs() if runs_evidence is None else runs_evidence,
         tags=tags,
         releases=releases,
         sha_is_ancestor_of_main=ancestor,
@@ -257,6 +282,7 @@ def test_prerelease_output_in_cli(tmp_path: Path, gate, files):
     (root / "src" / "oauth2_server" / "__init__.py").write_text('__version__ = "0.1.0a1"\n')
     (root / "CHANGELOG.md").write_text("## [0.1.0a1]\n\n- alpha\n")
     (root / "checks.json").write_text(json.dumps(check_runs()))
+    (root / "workflow-runs.json").write_text(json.dumps({"workflow_runs": workflow_runs()}))
     out = tmp_path / "out.txt"
     rc = gate.main(
         [
@@ -268,6 +294,8 @@ def test_prerelease_output_in_cli(tmp_path: Path, gate, files):
             SHA,
             "--check-runs",
             str(root / "checks.json"),
+            "--workflow-runs",
+            str(root / "workflow-runs.json"),
             "--ancestor",
             "true",
             "--github-output",
@@ -313,6 +341,7 @@ def test_cli_writes_outputs(tmp_path: Path, gate, files):
     (root / "src" / "oauth2_server" / "__init__.py").write_text(files["__init__.py"])
     (root / "CHANGELOG.md").write_text(files["CHANGELOG.md"])
     (root / "checks.json").write_text(json.dumps(check_runs()))
+    (root / "workflow-runs.json").write_text(json.dumps({"workflow_runs": workflow_runs()}))
     out = tmp_path / "outputs.txt"
     notes = tmp_path / "notes.md"
     rc = gate.main(
@@ -325,6 +354,8 @@ def test_cli_writes_outputs(tmp_path: Path, gate, files):
             SHA,
             "--check-runs",
             str(root / "checks.json"),
+            "--workflow-runs",
+            str(root / "workflow-runs.json"),
             "--tags-file",
             str(tmp_path / "tags.txt"),
             "--releases-file",

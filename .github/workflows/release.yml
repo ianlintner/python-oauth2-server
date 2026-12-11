@@ -112,7 +112,7 @@ jobs:
           cp verified-init.py verified-tree/src/oauth2_server/__init__.py
           cp verified-CHANGELOG.md verified-tree/CHANGELOG.md
 
-      - name: Collect check runs for the exact SHA (paginated)
+      - name: Collect check runs and trusted CI workflow runs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ steps.source.outputs.sha }}
@@ -124,6 +124,13 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" \
             --jq '.check_runs[]' > check-runs.ndjson
           python3 scripts/release/collect_check_runs.py check-runs.ndjson check-runs.json
+          # Check-run objects do not record the workflow event/branch. Bind
+          # the evidence to a green CI workflow run from a PUSH on main at
+          # this exact SHA (never a pull_request or side-branch run).
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?per_page=100" \
+            --jq '.workflow_runs[]' > ci-runs.ndjson
+          python3 scripts/release/select_ci_run.py ci-runs.ndjson "$SHA" trusted-run.json
 
       - name: Collect existing tags and releases
         env:
@@ -150,6 +157,7 @@ jobs:
             --version "$INPUT_VERSION" \
             --sha "$SOURCE_SHA" \
             --check-runs check-runs.json \
+            --workflow-runs trusted-run.json \
             --tags-file tags.txt \
             --releases-file releases.txt \
             --ancestor true \
@@ -160,7 +168,8 @@ jobs:
             echo
             echo "- Requested version: $INPUT_VERSION"
             echo "- Source SHA: $SOURCE_SHA"
-            echo "- Required checks: gate, db-tests, conformance (latest completed run per name succeeded on exact SHA)"
+            echo "- Required checks: gate, db-tests, conformance (newest attempt must pass on exact SHA)"
+            echo "- CI evidence: green push run on main at the exact SHA"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Docker Buildx for registry inspection
@@ -175,12 +184,18 @@ jobs:
           # Image tags are immutable once published. A retry after a partial
           # failure must not silently replace :X.Y.Z with a different digest.
           echo "$GH_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          inspect_out=inspect-version-absent.txt
           if docker buildx imagetools inspect \
-              "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}" >/dev/null 2>&1; then
+              "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}" >"$inspect_out" 2>&1; then
+            cat "$inspect_out"
             echo "::error::image tag :${VERSION} already exists; refusing to overwrite" >&2
             exit 1
           fi
-          echo "Versioned image tag :${VERSION} is absent; safe to publish." >> "$GITHUB_STEP_SUMMARY"
+          # A failed inspection is NOT proof of absence: a timeout or auth
+          # error must not let a retry overwrite an existing image. Only a
+          # confirmed manifest-not-found response permits publication.
+          python3 scripts/release/confirm_absent.py "$inspect_out"
+          echo "Versioned image tag :${VERSION} is confirmed absent; safe to publish." >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Build and publish versioned image
@@ -255,12 +270,16 @@ jobs:
             echo "::error::build-push-action returned an unexpected digest: '$DIGEST'" >&2
             exit 1
           fi
+          # Inspect the BARE tags: `tag@digest` is resolved by digest, so it
+          # would prove nothing about where each tag actually points.
           docker buildx imagetools inspect \
-            "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}@${DIGEST}" > inspect-version.txt
+            "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}" > inspect-version.txt
           docker buildx imagetools inspect \
-            "ghcr.io/${GITHUB_REPOSITORY}:sha-${SHA}@${DIGEST}" > inspect-sha.txt
-          grep -F "$DIGEST" inspect-version.txt
-          grep -F "$DIGEST" inspect-sha.txt
+            "ghcr.io/${GITHUB_REPOSITORY}:sha-${SHA}" > inspect-sha.txt
+          # The resolver prints the top-level manifest digest: require the
+          # exact pushed digest on both tags before creating the Release.
+          python3 scripts/release/check_tag_digests.py \
+            inspect-version.txt inspect-sha.txt "$DIGEST"
           echo "Pushed and verified digest: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
   release:
@@ -299,12 +318,33 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+          # `ls-remote --exit-code` returns 2 when the ref is absent, 0 when
+          # present; any other status (network/auth failure) fails closed.
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/${TAG}" > tag-check.txt 2>&1
+          tag_status=$?
+          set -e
+          if [ "$tag_status" -eq 0 ]; then
             echo "::error::tag $TAG appeared during publishing; refusing to overwrite" >&2
             exit 1
           fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [ "$tag_status" -ne 2 ]; then
+            echo "::error::tag lookup failed with status $tag_status; refusing to publish" >&2
+            cat tag-check.txt >&2
+            exit 1
+          fi
+          # Distinguish "release absent" (404) from lookup errors.
+          set +e
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > release-check.json 2> release-check.err
+          release_status=$?
+          set -e
+          if [ "$release_status" -eq 0 ]; then
             echo "::error::release $TAG appeared during publishing; refusing to overwrite" >&2
+            exit 1
+          fi
+          if ! grep -q 'release not found' release-check.err; then
+            echo "::error::release lookup failed with status $release_status" >&2
+            cat release-check.err >&2
             exit 1
           fi
 
@@ -355,10 +395,27 @@ jobs:
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
             --json tagName,url,targetCommitish,isDraft,isPrerelease > release-view.json
           git ls-remote --tags origin "refs/tags/${TAG}" > tag-ref.txt
+          # `git ls-remote` prints "<sha>\trefs/tags/<tag>" for a lightweight
+          # tag; compare it to the verified source SHA (annotated tags use
+          # the dereferenced ^{} line).
+          expected_ref="refs/tags/${TAG}"
+          actual_sha="$(awk -v ref="$expected_ref" '$2 == ref {print $1}' tag-ref.txt)"
+          if [ -z "$actual_sha" ]; then
+            actual_sha="$(awk -v ref="${expected_ref}^{}" '$2 == ref {print $1}' tag-ref.txt)"
+          fi
+          if [ "$actual_sha" != "$SHA" ]; then
+            echo "::error::tag $TAG points to '$actual_sha', expected '$SHA'" >&2
+            exit 1
+          fi
+          target="$(jq -r '.targetCommitish' release-view.json)"
+          if [ "$target" != "$SHA" ]; then
+            echo "::error::release target '$target' does not match '$SHA'" >&2
+            exit 1
+          fi
           {
             echo "### Published $TAG"
             echo
-            echo "- Source SHA: \`$SHA\`"
+            echo "- Source SHA: \`$SHA\` (tag and Release target verified)"
             echo "- Image digest: \`$DIGEST\`"
             echo '- Release:'
             echo '```json'

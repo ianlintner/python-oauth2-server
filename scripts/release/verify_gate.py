@@ -109,32 +109,30 @@ def _changelog_section(changelog: str, version: str) -> str:
     return body
 
 
-def _run_order(run: dict) -> tuple[str, int]:
-    """Order check runs by completion time, breaking ties by numeric id."""
-    completed = run.get("completed_at")
-    completed = completed if isinstance(completed, str) else ""
+def _run_order(run: dict) -> tuple[str, str, int]:
+    """Order check attempts by start time, then completion, then numeric id."""
+
+    def stamp(key: str) -> str:
+        value = run.get(key)
+        return value if isinstance(value, str) else ""
+
     raw_id = run.get("id")
     try:
         run_id = int(raw_id)
     except (TypeError, ValueError):
         run_id = 0
-    return completed, run_id
+    return stamp("started_at"), stamp("completed_at"), run_id
 
 
 def _check_checks(check_runs: dict, sha: str) -> None:
     runs = check_runs.get("check_runs")
     if not isinstance(runs, list):
         raise VerifyError("check-runs payload has no check_runs list")
-    # A check only counts when it is completed, successful AND bound to the
-    # exact SHA under release.  Same-name success on another commit is not
-    # evidence about this commit. When a check ran more than once on the SHA
-    # (re-run or workflow_dispatch), only its LATEST run decides; a stale
-    # success can never authorize a release after a later failure.
-    relevant = [
-        run
-        for run in runs
-        if isinstance(run, dict) and run.get("head_sha") == sha and run.get("status") == "completed"
-    ]
+    # Select the newest attempt for each name FIRST (a re-run can be queued
+    # or in progress), then require that attempt to be completed and
+    # successful. A stale success must never authorize a release while a
+    # newer attempt is still running.
+    relevant = [run for run in runs if isinstance(run, dict) and run.get("head_sha") == sha]
     latest: dict[str, dict] = {}
     for run in relevant:
         name = run.get("name")
@@ -143,11 +141,43 @@ def _check_checks(check_runs: dict, sha: str) -> None:
         previous = latest.get(name)
         if previous is None or _run_order(run) >= _run_order(previous):
             latest[name] = run
-    passing = {name for name, run in latest.items() if run.get("conclusion") == "success"}
+    passing = {
+        name
+        for name, run in latest.items()
+        if run.get("status") == "completed" and run.get("conclusion") == "success"
+    }
     missing = [name for name in REQUIRED_CHECKS if name not in passing]
     if missing:
         raise VerifyError(
-            "required checks are not successful on the exact release SHA: " + ", ".join(missing)
+            "required checks are not successfully completed on the exact release SHA "
+            "(newest attempt must pass): " + ", ".join(missing)
+        )
+
+
+def _check_workflow_runs(workflow_runs, sha: str) -> None:
+    """Require a successful push CI run on main bound to the exact SHA.
+
+    The commits/{sha}/check-runs endpoint does not expose the triggering
+    event or head branch, so check runs alone cannot distinguish a push on
+    merged main from a pull_request run on a side-branch commit that happens
+    to be reachable from main.  The workflow also collects the Actions
+    workflow runs for CI and lets this gate bind the evidence.
+    """
+    runs = list(workflow_runs or ())
+    trusted = [
+        run
+        for run in runs
+        if isinstance(run, dict)
+        and run.get("head_sha") == sha
+        and run.get("event") == "push"
+        and run.get("head_branch") == "main"
+        and run.get("status") == "completed"
+        and run.get("conclusion") == "success"
+    ]
+    if not trusted:
+        raise VerifyError(
+            "no successful CI workflow run for a push on main at the exact release SHA; "
+            "check runs alone are not sufficient evidence"
         )
 
 
@@ -193,6 +223,7 @@ def verify(
     tags=(),
     releases=(),
     sha_is_ancestor_of_main: bool,
+    workflow_runs=(),
 ) -> ReleaseContext:
     """Apply every D4 condition; return the release context on success."""
     normalized = normalize_version(version)
@@ -219,6 +250,7 @@ def verify(
     _check_names(releases, "release", tag)
 
     _check_checks(check_runs, sha)
+    _check_workflow_runs(workflow_runs, sha)
 
     body = _changelog_section(changelog, normalized)
     notes = _build_notes(version=normalized, sha=sha, section=body)
@@ -249,6 +281,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sha", required=True)
     parser.add_argument(
         "--check-runs", help="JSON file with a check_runs list (omit with --render-notes-only)"
+    )
+    parser.add_argument(
+        "--workflow-runs",
+        help="JSON file with a workflow_runs list from the Actions workflow-runs API",
     )
     parser.add_argument("--tags-file", help="one tag name per line")
     parser.add_argument("--releases-file", help="one release tag name per line")
@@ -286,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not args.check_runs:
                 raise VerifyError("--check-runs is required unless --render-notes-only is set")
+            if not args.workflow_runs:
+                raise VerifyError("--workflow-runs is required unless --render-notes-only is set")
             ctx = verify(
                 version=args.version,
                 sha=args.sha,
@@ -293,6 +331,9 @@ def main(argv: list[str] | None = None) -> int:
                 init=(root / "src" / "oauth2_server" / "__init__.py").read_text(),
                 changelog=(root / "CHANGELOG.md").read_text(),
                 check_runs=json.loads(Path(args.check_runs).read_text()),
+                workflow_runs=json.loads(Path(args.workflow_runs).read_text()).get(
+                    "workflow_runs", []
+                ),
                 tags=_read_lines(args.tags_file),
                 releases=_read_lines(args.releases_file),
                 sha_is_ancestor_of_main=args.ancestor == "true",

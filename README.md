@@ -1055,29 +1055,40 @@ Releases are two-phase and never push directly to `main`:
      unless `pyproject.toml` and `oauth2_server.__version__` both equal the
      requested version, the `vX.Y.Z` tag and GitHub Release are absent, the
      `gate`, `db-tests` and `conformance` checks all report `success` with
-     `head_sha` equal to that exact commit, and `CHANGELOG.md` has a
-     non-empty `## [X.Y.Z]` section. Check runs are fetched with
+     `head_sha` equal to that exact commit. Evidence is bound to CI: in
+     addition to the check runs, `verify` requires a completed `success`
+     workflow run of `ci.yml` with `event=push`, `head_branch=main` and
+     `head_sha` equal to the release SHA (a `pull_request` run or a run on a
+     side-branch commit cannot satisfy it). Check runs are fetched with
      `gh api --paginate` and normalized by
-     `scripts/release/collect_check_runs.py`; a same-name success on a
-     different commit never satisfies the gate, and if a check ran more than
-     once on the release SHA only its latest completed run decides (a stale
-     success never survives a later failure). It also refuses to overwrite
-     an existing `:X.Y.Z` GHCR tag, so a retry after a partial failure stays
-     immutable. `workflow_dispatch` is only honoured from `main`.
+     `scripts/release/collect_check_runs.py`; the CI runs are selected by
+     `scripts/release/select_ci_run.py`. A same-name success on a different
+     commit never satisfies the gate, and for repeated runs the NEWEST
+     attempt is selected first, then required to be completed and successful
+     (a stale success never survives a later failure or an in-progress
+     re-run). It also refuses to overwrite an existing `:X.Y.Z` GHCR tag:
+     publication proceeds only on a confirmed manifest-not-found response,
+     never on a timeout or auth error (`scripts/release/confirm_absent.py`).
+     `workflow_dispatch` is only honoured from `main`.
    - `publish` materialises the verified source tree from `git archive
      <SHA>` on a `main` checkout (`persist-credentials: false`),
      builds `Dockerfile`, and pushes
      `ghcr.io/ianlintner/python-oauth2-server:X.Y.Z` and `:sha-<sha>` with OCI
      version/revision labels. It never moves `latest` (main CI owns that tag)
-     and never writes to a branch. The build-push digest is read back from the
-     registry with `docker buildx imagetools inspect <tag>@<digest>` for both
-     tags before the job succeeds.
-   - `release` re-checks that the tag/Release are still absent, renders notes
+     and never writes to a branch. The build-push digest is verified against
+     both BARE tags (`docker buildx imagetools inspect <tag>`, never
+     `<tag>@<digest>` which would resolve the digest itself) by
+     `scripts/release/check_tag_digests.py`, which compares the reported
+     top-level manifest digest with the pushed digest for both tags.
+   - `release` re-checks that the tag/Release are still absent, treating any
+     lookup error as a hard failure rather than as absence, renders notes
      from the CHANGELOG section plus an Artifacts table (image refs with the
      real `@sha256:` digest, source SHA and run link), and calls
      `gh release create vX.Y.Z --target <sha> --title vX.Y.Z --notes-file ...`.
      It reads back `gh release view` and `git ls-remote --tags origin` into the
-     job summary. A failure before this step leaves no tag and no Release.
+     job summary and verifies both the tag ref and Release target equal the
+     verified source SHA. A failure before this step leaves no tag and no
+     Release.
      Prerelease versions (`rcN`/`aN`/`bN`) are created with `--prerelease
      --latest=false`, so they never become the repository's "Latest" release.
 
