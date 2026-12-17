@@ -5,6 +5,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from oauth2_server.routes.wellknown import SCOPES_SUPPORTED
+from tests.helpers import TEST_JWT_SECRET
 from tests.test_jwks_rs256 import _rs256_app
 from tests.test_token_endpoint import run_code_flow
 
@@ -181,7 +182,7 @@ async def test_userinfo_foreign_jwt_rejected_not_500(client_app):
     """
     import jwt as pyjwt
 
-    jwt_secret = "unit-test-secret-not-for-production-0123456789abcdef"
+    jwt_secret = TEST_JWT_SECRET
     foreign = pyjwt.encode(
         {"sub": "u1", "iss": "https://auth.example.com", "exp": 9999999999, "iat": 1},
         jwt_secret,
@@ -347,7 +348,7 @@ async def test_discovery_advertises_introspection_signing_algs_without_rs256(cli
 
 @pytest.fixture(scope="module")
 def rsa_pem() -> str:
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     return private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,

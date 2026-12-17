@@ -853,7 +853,7 @@ def _ca_pem() -> str:
     from cryptography.hazmat.primitives.asymmetric import rsa as crypto_rsa
     from cryptography.x509.oid import NameOID
 
-    key = crypto_rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key = crypto_rsa.generate_private_key(public_exponent=65537, key_size=3072)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "conformance-ca")])
     now = datetime.now(UTC)
     cert = (
