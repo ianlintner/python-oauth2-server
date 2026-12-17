@@ -1054,6 +1054,28 @@ def test_seed_v1_tls_client_auth_requires_dn_and_no_secret(client_fragment, need
     _rejects(text, needle)
 
 
+@pytest.mark.parametrize(
+    ("dn", "needle"),
+    [
+        ('"CN=x\\tCN=y"', "control characters"),
+        ("CN=" + "a" * 2003, "at most 1024"),
+    ],
+)
+def test_seed_v1_tls_client_auth_dn_shares_registration_shape_rules(dn, needle):
+    # The Subject DN is compared byte-exactly against the proxy's
+    # X-SSL-Client-S-DN header, so it must pass the same shared shape check
+    # (no control characters, <= 1024 chars) as RFC 7591 / the admin API.
+    text = VALID.replace(
+        "  - client_id: client-a\n"
+        "    client_secret: test-only-secret\n"
+        "    token_endpoint_auth_method: client_secret_basic\n",
+        "  - client_id: client-a\n"
+        "    token_endpoint_auth_method: tls_client_auth\n"
+        f"    tls_client_auth_subject_dn: {dn}\n",
+    )
+    _rejects(text, needle)
+
+
 @pytest.mark.parametrize("alg", ["ES256", "ML-DSA-44", "HS256", "none"])
 @pytest.mark.parametrize(
     "field", ["id_token_signed_response_alg", "introspection_signed_response_alg"]
@@ -1077,6 +1099,31 @@ def test_seed_v1_rejects_unsupported_client_signing_alg(field, alg):
 def test_seed_v1_rejects_bad_logout_and_mtls_client_fields(field, value):
     text = VALID.replace("client_id: client-a", f"client_id: client-a\n    {field}: {value}")
     _rejects(text, "client")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        # backchannel_logout_uri is POSTed to by the server, so it needs the
+        # https + public-host (SSRF-class) guard, not the lax http(s) regex.
+        ("backchannel_logout_uri", "http://169.254.169.254/latest"),
+        ("backchannel_logout_uri", "http://127.0.0.1:8081/x"),
+        ("backchannel_logout_uri", "https://localhost/x"),
+        ("backchannel_logout_uri", "https://169.254.169.254/x"),
+        # Same loopback/private-host rejection for the redirect-style URIs.
+        ("frontchannel_logout_uri", "http://169.254.169.254/x"),
+        ("post_logout_redirect_uris", "['http://169.254.169.254/x']"),
+        ("post_logout_redirect_uris", "['http://example.com/x']"),
+    ],
+)
+def test_seed_v1_rejects_private_or_non_https_logout_targets(field, value):
+    text = VALID.replace("client_id: client-a", f"client_id: client-a\n    {field}: {value}")
+    _rejects(text, "client")
+
+
+def test_seed_v1_rejects_reserved_rs256_kid_on_non_rs256_key():
+    text = VALID + "signingKeys:\n  - {kid: seed-rs256, alg: HS256}\n"
+    _rejects(text, "reserved")
 
 
 def test_seed_v1_rejects_private_jwk_member():

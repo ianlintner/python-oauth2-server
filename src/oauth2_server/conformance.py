@@ -45,6 +45,11 @@ from sqlalchemy.engine import make_url
 from oauth2_server.config import Config
 from oauth2_server.keys import KeySet, SigningKey, generate_signing_key
 from oauth2_server.models import Client, User
+from oauth2_server.services.clients import (
+    is_valid_backchannel_logout_uri,
+    is_valid_redirect_uri,
+    validate_subject_dn,
+)
 from oauth2_server.services.credential_storage import derive_seal_key, seal, secret_verifier
 from oauth2_server.security import hash_password_async
 from oauth2_server.storage.base import Storage
@@ -100,7 +105,6 @@ AUTH_METHODS = (
 DEFAULT_RS256_KID = "seed-rs256"
 # Seed v1 regexes from oauth2-conformance/schemas/seed.schema.json.
 _RESOURCE_URI_RE = re.compile(r"^https?://[^/?#\s]+/[^/?#\s][^#\s]*$")
-_LOGOUT_URI_RE = re.compile(r"^https?://[^#\s]+$")
 # Algorithms this server can provision. Other well-formed schema values
 # (ES256, PS256, ...) are refused rather than silently skipped.
 SUPPORTED_SEED_ALGS = ("HS256", "RS256")
@@ -540,21 +544,32 @@ def _validate_seed(seed: Seed) -> None:
         seen_resources.add(entry.resource)
 
     kids: set[str] = set()
-    for key in seed.signing_keys:
-        _nonempty("signingKeys[].kid", key.kid)
-        if key.kid in kids:
-            raise ConformanceError(f"duplicate signing key kid {key.kid!r}")
-        kids.add(key.kid)
-        if key.use != "sig":
-            raise ConformanceError(f'signing key {key.kid!r}: use must be "sig"')
-        if not _well_formed_alg(key.alg):
+    for spec in seed.signing_keys:
+        _nonempty("signingKeys[].kid", spec.kid)
+        if spec.kid in kids:
+            raise ConformanceError(f"duplicate signing key kid {spec.kid!r}")
+        kids.add(spec.kid)
+        if spec.use != "sig":
+            raise ConformanceError(f'signing key {spec.kid!r}: use must be "sig"')
+        if not _well_formed_alg(spec.alg):
             raise ConformanceError(
-                f"signing key {key.kid!r}: alg {key.alg!r} is not RS/ES/PS/HS + 3 digits"
+                f"signing key {spec.kid!r}: alg {spec.alg!r} is not RS/ES/PS/HS + 3 digits"
             )
-        if key.alg not in SUPPORTED_SEED_ALGS:
+        if spec.alg not in SUPPORTED_SEED_ALGS:
             raise ConformanceError(
-                f"signing key {key.kid!r}: alg {key.alg} is not supported by this server "
+                f"signing key {spec.kid!r}: alg {spec.alg} is not supported by this server "
                 f"({', '.join(SUPPORTED_SEED_ALGS)})"
+            )
+        # `DEFAULT_RS256_KID` is reserved for the auto-provisioned RS256 key
+        # appended when the seed has no RS256 key. A non-RS256 signing key
+        # that claims the same kid would collide with it after append (kids
+        # are not namespaced by algorithm, so both `current_for_alg` and
+        # `find` become ambiguous). Refuse it rather than silently collide.
+        reserved_kid_collision = spec.kid == DEFAULT_RS256_KID and spec.alg != "RS256"
+        if reserved_kid_collision:
+            raise ConformanceError(
+                f"signing key {spec.kid!r}: kid is reserved for the RS256 default and "
+                "must not be used by a non-RS256 key"
             )
 
     client_ids: set[str] = set()
@@ -647,17 +662,39 @@ def _validate_client(client: SeedClient) -> None:
             )
     elif client.tls_client_auth_subject_dn == "":
         raise ConformanceError(f"client {cid!r}: tls_client_auth_subject_dn must not be empty")
+    # The Subject DN is the value compared byte-exactly against the proxy's
+    # `X-SSL-Client-S-DN` header at auth time, so it gets the same shared
+    # shape check (max length, no control characters) as RFC 7591 and the
+    # admin API rather than a local non-empty-only test.
+    dn_error = validate_subject_dn(method or "", client.tls_client_auth_subject_dn)
+    if dn_error is not None:
+        raise ConformanceError(f"client {cid!r}: {dn_error}")
     for field_name, value in (
         ("id_token_signed_response_alg", client.id_token_signed_response_alg),
         ("introspection_signed_response_alg", client.introspection_signed_response_alg),
     ):
+        # The contract marks these two as advisory (validate-only): the value
+        # must be RS256 when present but is not persisted — the Client model
+        # has no column for them.
         if value is not None and value != "RS256":
             raise ConformanceError(f"client {cid!r}: {field_name} {value!r} is not RS256")
-    for uri in (client.backchannel_logout_uri, client.frontchannel_logout_uri):
-        if uri and not _LOGOUT_URI_RE.fullmatch(uri):
-            raise ConformanceError(f"client {cid!r}: invalid logout URI {uri!r}")
+    # Logout targets follow the same intake rules as sibling paths, not the
+    # lax `^https?://...$` shape regex: the server POSTs the RS256-signed
+    # logout_token to `backchannel_logout_uri` itself, so it must be https
+    # with a public host (SSRF-class guard), while the redirect-style URIs
+    # must be http(s) without a fragment.
+    if client.backchannel_logout_uri and not is_valid_backchannel_logout_uri(
+        client.backchannel_logout_uri
+    ):
+        raise ConformanceError(
+            f"client {cid!r}: invalid logout URI {client.backchannel_logout_uri!r}"
+        )
+    if client.frontchannel_logout_uri and not is_valid_redirect_uri(client.frontchannel_logout_uri):
+        raise ConformanceError(
+            f"client {cid!r}: invalid logout URI {client.frontchannel_logout_uri!r}"
+        )
     for uri in client.post_logout_redirect_uris:
-        if not _LOGOUT_URI_RE.fullmatch(uri):
+        if not is_valid_redirect_uri(uri):
             raise ConformanceError(f"client {cid!r}: invalid logout URI {uri!r}")
 
     _validate_client_jwks(client)
