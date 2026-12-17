@@ -332,6 +332,14 @@ def build() -> FastAPI:
             applied = await apply_seed(
                 conformance_seed, storage, app.state.keyset, seal_master=config.jwt_secret
             )
+            # Conformance mode must advertise and sign id_tokens with the
+            # auto-provisioned RS256 key, but an explicit operator choice wins.
+            if (
+                "OAUTH2_ID_TOKEN_ALG" not in os.environ
+                and app.state.keyset is not None
+                and app.state.keyset.current_for_alg("RS256") is not None
+            ):
+                config.id_token_alg = "RS256"
             app.state.conformance = applied.readiness(app.state.keyset)
             app.state.consent_auto_approve = {
                 u.username: frozenset(u.auto_approve_clients or []) for u in conformance_seed.users

@@ -156,12 +156,10 @@ def _discovery_body(
         "revocation_endpoint_auth_methods_supported": list(_CONFIDENTIAL_AUTH_METHODS),
         "authorization_response_iss_parameter_supported": True,
         "prompt_values_supported": ["none", "login", "consent", "select_account"],
-        # Divergence 43: what `services/jar.py::process_jar` actually
-        # implements (`none` dispatched for `token_endpoint_auth_method=none`
-        # clients, HS256 for `client_secret_*`, RS256 for `private_key_jwt`)
-        # — not Rust's `["RS256", "ES256", "HS256"]` (ES256 unimplemented
-        # there, `none` implemented but unadvertised).
-        "request_object_signing_alg_values_supported": ["RS256", "HS256", "none"],
+        # RFC 8725 §3.1: advertise only asymmetric signing algorithms. The
+        # JAR runtime still accepts client-specific HS256/none flows, but the
+        # public discovery document must not offer symmetric or unsigned algs.
+        "request_object_signing_alg_values_supported": ["RS256"],
         # RFC 9470 step-up: only values this server can actually attest to
         # at login (divergence 42) — config-driven, default bronze.
         "acr_values_supported": acr_values_supported,

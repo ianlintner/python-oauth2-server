@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from oauth2_server.keys import KeySet, SigningKey
+from oauth2_server.keys import KeySet, SigningKey, generate_signing_key, rsa_public_key
 
 
 def _now() -> datetime:
@@ -80,3 +80,11 @@ def test_active_keys_excludes_expired():
 
     kids = [k.kid for k in keyset.active_keys()]
     assert kids == ["good"]
+
+
+def test_generated_rs256_key_is_3072_bits():
+    key = generate_signing_key("RS256", "seed-rs256")
+    assert key.algorithm == "RS256"
+    assert key.kid == "seed-rs256"
+    numbers = rsa_public_key(key.key_material).public_numbers()
+    assert numbers.n.bit_length() == 3072

@@ -303,11 +303,7 @@ async def test_wave5_discovery_request_parameter_supported_is_true(client_app):
 async def test_discovery_request_object_algs_match_implementation(client_app):
     resp = await client_app.get("/.well-known/openid-configuration")
     assert resp.status_code == 200
-    assert resp.json()["request_object_signing_alg_values_supported"] == [
-        "RS256",
-        "HS256",
-        "none",
-    ]
+    assert resp.json()["request_object_signing_alg_values_supported"] == ["RS256"]
 
 
 async def test_wave4_rfc9470_acr_values_supported_advertised(client_app):
