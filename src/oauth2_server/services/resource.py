@@ -98,7 +98,10 @@ def validate_resources_for_client(
         resource = validate_resource_for_client(client, config, item)
         # `validate_resource_for_client` returns `None` only for an absent
         # (None) input; every item here is a non-blank `str`, so the result
-        # is always a validated `str`.
-        assert resource is not None
+        # is always a validated `str`. Guard defensively rather than relying
+        # on `assert` (which is stripped under `python -O`): a `None` here
+        # would mean a blank/absent item slipped through the check above.
+        if resource is None:  # pragma: no cover - unreachable by the check at :96
+            raise OAuthError("invalid_target", _INVALID_TARGET_DESCRIPTION, 400)
         validated.append(resource)
     return list(dict.fromkeys(validated))
