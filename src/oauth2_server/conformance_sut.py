@@ -13,7 +13,10 @@ Implemented capabilities (advertised verbatim at `GET /conformance/capabilities`
 
 * `provider-base-url-configurable` — per-provider endpoint overrides (`OAUTH2_<PROVIDER>_{AUTH,TOKEN,USERINFO}_URL`); conformance/test only for loopback http.
 
-Not implemented, therefore not advertised: `restart`, `multi-instance`, `mtls`.
+* `mtls` — advertised with its HTTPS base URL only when the optional loopback
+  listener is configured.
+
+Not implemented, therefore not advertised: `restart`, `multi-instance`.
 """
 
 from __future__ import annotations
@@ -49,10 +52,14 @@ async def _json_object(request: Request) -> dict | None:
 
 
 @router.get("/capabilities")
-async def capabilities() -> ORJSONResponse:
-    return ORJSONResponse(
-        {"interface_version": INTERFACE_VERSION, "capabilities": list(CAPABILITIES)}
-    )
+async def capabilities(request: Request) -> ORJSONResponse:
+    caps = list(CAPABILITIES)
+    payload: dict = {"interface_version": INTERFACE_VERSION, "capabilities": caps}
+    mtls_base_url = getattr(request.app.state, "conformance_mtls_base_url", None)
+    if isinstance(mtls_base_url, str) and mtls_base_url:
+        caps.append("mtls")
+        payload["mtls"] = {"base_url": mtls_base_url}
+    return ORJSONResponse(payload)
 
 
 @router.post("/clock")

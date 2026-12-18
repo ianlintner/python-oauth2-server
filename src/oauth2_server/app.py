@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
@@ -17,6 +18,7 @@ from oauth2_server.bootstrap import seed_admin_user, warn_tls_clients_without_su
 from oauth2_server.config import Config
 from oauth2_server import clock, conformance_sut
 from oauth2_server.conformance import apply_seed, seed_from_env
+from oauth2_server.conformance_mtls import mtls_config_from_env, start_mtls_proxy
 from oauth2_server.keys import seed_keyset
 from oauth2_server.middleware import (
     apply_security_headers,
@@ -69,6 +71,8 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(default_response_class=ORJSONResponse, lifespan=lifespan)
     app.state.config = config
+    app.state.conformance_mtls_proxy_token = None
+    app.state.conformance_mtls_base_url = None
     app.state.storage = storage
     # Server key for unsealing HMAC client-secret key material (clients.
     # client_secret_key); derived from `jwt_secret`, so rotating it requires
@@ -305,7 +309,12 @@ def build() -> FastAPI:
     # or an invalid seed aborts startup before any storage is opened. The
     # seeded issuer is authoritative for `iss` and discovery.
     conformance_seed = seed_from_env(os.environ, config)
+    conformance_mtls = None
+    proxy_token = None
     if conformance_seed is not None:
+        conformance_mtls = mtls_config_from_env(os.environ, conformance_seed)
+        if conformance_mtls is not None:
+            proxy_token = secrets.token_hex(32)
         config.issuer = conformance_seed.issuer
         # The contract's example issuer is plain http://localhost:8080, and a
         # `Secure` session cookie is never sent back over http, so the test
@@ -347,11 +356,26 @@ def build() -> FastAPI:
         else:
             await seed_admin_user(storage, config)
         await warn_tls_clients_without_subject_dn(storage)
-        yield
-        await app.state.http_client.aclose()
+        mtls_proxy = None
+        try:
+            if conformance_mtls is not None:
+                assert proxy_token is not None
+                mtls_proxy = await start_mtls_proxy(
+                    conformance_mtls,
+                    upstream_url=f"http://127.0.0.1:{config.port}",
+                    proxy_token=proxy_token,
+                )
+            yield
+        finally:
+            if mtls_proxy is not None:
+                await mtls_proxy.aclose()
+            await app.state.http_client.aclose()
 
     app = create_app(config, storage, lifespan=lifespan)
     if conformance_seed is not None:
+        if conformance_mtls is not None:
+            app.state.conformance_mtls_proxy_token = proxy_token
+            app.state.conformance_mtls_base_url = conformance_mtls.base_url
         # SUT interface v2 (/conformance/*): never mounted outside the mode.
         app.include_router(conformance_sut.router)
     if tracing:

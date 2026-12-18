@@ -56,6 +56,8 @@ def _isolated_clock():
 
 @pytest.fixture
 def conformance_env(monkeypatch, tmp_path):
+    for suffix in ("ADDR", "CERT", "KEY", "BASE_URL"):
+        monkeypatch.delenv("OAUTH2_CONFORMANCE_MTLS_" + suffix, raising=False)
     seed = tmp_path / "seed.yaml"
     seed.write_text(SEED, encoding="utf-8")
     monkeypatch.setenv("OAUTH2_JWT_SECRET", SECRET)
@@ -70,10 +72,10 @@ def _http(app):
     return AsyncClient(transport=ASGITransport(app=app), base_url=ISSUER)
 
 
-async def _code(client) -> str:
+async def _code(client, client_id="client-a") -> str:
     params = {
         "response_type": "code",
-        "client_id": "client-a",
+        "client_id": client_id,
         "redirect_uri": REDIRECT,
         "code_challenge": PKCE_CHALLENGE,
         "code_challenge_method": "S256",
