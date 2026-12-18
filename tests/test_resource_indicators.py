@@ -446,3 +446,181 @@ def test_resource_allow_list_env_is_comma_separated(monkeypatch):
     monkeypatch.setenv("OAUTH2_RESOURCE_ALLOW_LIST", "https://a.example, https://b.example")
     cfg = Config(jwt_secret="x" * 40)
     assert cfg.resource_allow_list == ["https://a.example", "https://b.example"]
+
+
+# --- multi-`resource` (RFC 8707 §2/§3) ----------------------------------------
+
+RESOURCE_A = "https://api-a.example/"
+RESOURCE_B = "https://api-b.example/"
+
+
+def _basic_headers() -> dict:
+    raw = f"{BASIC[0]}:{BASIC[1]}".encode()
+    return {"Authorization": "Basic " + base64.b64encode(raw).decode()}
+
+
+async def _multi_resource_client_credentials(
+    client_app, resources: list[str], *, query: bool = False
+):
+    """POST /oauth/token with repeated `resource` FORM fields (or query)."""
+    headers = _basic_headers()
+    data = {"grant_type": "client_credentials", "resource": resources}
+    if query:
+        url = "/oauth/token?" + "&".join(f"resource={r}" for r in resources)
+        return await client_app.post(
+            url, data={"grant_type": "client_credentials"}, headers=headers
+        )
+    return await client_app.post("/oauth/token", data=data, headers=headers)
+
+
+async def test_client_credentials_multiple_resources_emits_aud_array(client_app):
+    resp = await _multi_resource_client_credentials(client_app, [RESOURCE_A, RESOURCE_B])
+    assert resp.status_code == 200, resp.text
+    claims = _claims(resp.json()["access_token"])
+    assert claims["aud"] == [RESOURCE_A, RESOURCE_B]
+
+
+async def test_client_credentials_single_resource_emits_bare_string_aud(client_app):
+    resp = await _multi_resource_client_credentials(client_app, [RESOURCE_A])
+    assert resp.status_code == 200, resp.text
+    assert _claims(resp.json()["access_token"])["aud"] == RESOURCE_A
+
+
+async def test_client_credentials_duplicate_resource_deduplicates_preserving_order(client_app):
+    resp = await _multi_resource_client_credentials(
+        client_app, [RESOURCE_A, RESOURCE_B, RESOURCE_A]
+    )
+    assert resp.status_code == 200, resp.text
+    assert _claims(resp.json()["access_token"])["aud"] == [RESOURCE_A, RESOURCE_B]
+
+
+async def test_client_credentials_multi_resource_in_query_rejected(client_app):
+    # Repeated `resource` in the QUERY string is a duplicate parameter (400).
+    resp = await _multi_resource_client_credentials(
+        client_app, [RESOURCE_A, RESOURCE_B], query=True
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_request"
+
+
+async def test_client_credentials_blank_resource_rejected_invalid_target(client_app):
+    resp = await _multi_resource_client_credentials(client_app, [""])
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["error"] == "invalid_target"
+    assert body["error_description"] == "resource must be an absolute URI without a fragment"
+
+
+async def test_client_credentials_one_bad_resource_rejected_invalid_target(client_app):
+    resp = await _multi_resource_client_credentials(client_app, [RESOURCE_A, "/relative"])
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_target"
+
+
+async def test_refresh_multi_resource_narrows_subset(client_app):
+    # A code flow grants a single resource; refresh may present multiple
+    # `resource` form params, provided every one is in the original audience.
+    code = await _code_flow(client_app, RESOURCE)
+    refresh_token = code["refresh_token"]
+
+    resp = await client_app.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "resource": [RESOURCE, RESOURCE],
+        },
+        headers=_basic_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert _claims(resp.json()["access_token"])["aud"] == RESOURCE
+
+
+async def test_refresh_multi_resource_widening_rejected(client_app):
+    code = await _code_flow(client_app, RESOURCE)
+    refresh_token = code["refresh_token"]
+
+    resp = await client_app.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "resource": [RESOURCE, OTHER_RESOURCE],
+        },
+        headers=_basic_headers(),
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_target"
+
+
+async def test_token_exchange_multi_resource_narrows_subject_aud(client_app):
+    from tests.test_token_exchange import (
+        _claims_jwt,
+        _seed_exchange_client,
+        _seed_subject_token,
+    )
+
+    await _seed_exchange_client(client_app)
+    subject = _claims_jwt(aud=[RESOURCE_A, RESOURCE_B])
+    await _seed_subject_token(client_app, access_token=subject, client_id="tx_client")
+
+    raw = b"tx_client:tx_secret"
+    headers = {"Authorization": "Basic " + base64.b64encode(raw).decode()}
+    resp = await client_app.post(
+        "/oauth/token",
+        data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token": subject,
+            "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "resource": [RESOURCE_A, RESOURCE_B],
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    aud = _claims(resp.json()["access_token"])["aud"]
+    assert aud == [RESOURCE_A, RESOURCE_B]
+
+
+async def test_device_grant_multi_resource_accepted(client_app):
+    start = await start_device_flow(client_app)
+    assert start.status_code == 200, start.text
+    device_code = start.json()["device_code"]
+    user_code = start.json()["user_code"]
+
+    await login_session(client_app)
+    approve = await device_verify_post(client_app, user_code, "approve")
+    assert approve.status_code == 200, approve.text
+
+    resp = await client_app.post(
+        "/oauth/token",
+        data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": device_code,
+            "resource": [RESOURCE_A, RESOURCE_B],
+        },
+        headers=_basic_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert _claims(resp.json()["access_token"])["aud"] == [RESOURCE_A, RESOURCE_B]
+
+
+async def test_jwt_bearer_multi_resource_accepted(client_app):
+    from tests.helpers import generate_rsa_keypair
+    from tests.test_jwt_bearer_grant import _assertion, _setup
+
+    key, jwks = generate_rsa_keypair()
+    await _setup(client_app, jwks=jwks)
+
+    raw = b"jb_client:jb_secret"
+    headers = {"Authorization": "Basic " + base64.b64encode(raw).decode()}
+    resp = await client_app.post(
+        "/oauth/token",
+        data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": _assertion(key),
+            "resource": [RESOURCE_A, RESOURCE_B],
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert _claims(resp.json()["access_token"])["aud"] == [RESOURCE_A, RESOURCE_B]

@@ -295,19 +295,23 @@ async def token_status_list(request: Request) -> ORJSONResponse:
     )
 
 
-def _missing_token_response() -> ORJSONResponse:
+def _missing_token_response(issuer: str) -> ORJSONResponse:
+    metadata_url = f"{issuer.rstrip('/')}/.well-known/oauth-protected-resource"
     return ORJSONResponse(
         {"error": "invalid_token", "error_description": "Missing access token"},
         status_code=401,
-        headers={"WWW-Authenticate": "Bearer"},
+        headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"'},
     )
 
 
-def _invalid_token_response(description: str) -> ORJSONResponse:
+def _invalid_token_response(description: str, issuer: str) -> ORJSONResponse:
+    metadata_url = f"{issuer.rstrip('/')}/.well-known/oauth-protected-resource"
     return ORJSONResponse(
         {"error": "invalid_token", "error_description": description},
         status_code=401,
-        headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        headers={
+            "WWW-Authenticate": f'Bearer error="invalid_token", resource_metadata="{metadata_url}"'
+        },
     )
 
 
@@ -437,7 +441,8 @@ def _enforce_token_binding(
         ):
             return (
                 _invalid_token_response(
-                    "Certificate-bound access token requires a matching client certificate"
+                    "Certificate-bound access token requires a matching client certificate",
+                    config.issuer,
                 ),
                 None,
             )
@@ -457,7 +462,7 @@ async def userinfo(request: Request) -> ORJSONResponse:
             token_str = candidate
 
     if token_str is None:
-        return _missing_token_response()
+        return _missing_token_response(request.app.state.config.issuer)
 
     config = request.app.state.config
     storage = request.app.state.storage
@@ -474,7 +479,7 @@ async def userinfo(request: Request) -> ORJSONResponse:
 
     row = await storage.get_token_by_access_token(token_str)
     if row is None or row.revoked or row.expires_at <= clock.now():
-        return _invalid_token_response("Invalid or expired access token")
+        return _invalid_token_response("Invalid or expired access token", config.issuer)
 
     binding_failure, dpop_validated = _enforce_token_binding(request, config, token_str)
     if binding_failure is not None:
@@ -482,7 +487,9 @@ async def userinfo(request: Request) -> ORJSONResponse:
 
     subject = row.user_id
     if subject is None:
-        return _invalid_token_response("Access token does not represent an authenticated user")
+        return _invalid_token_response(
+            "Access token does not represent an authenticated user", config.issuer
+        )
 
     scopes = set(row.scope.split())
     response: dict[str, str] = {"sub": subject, "iss": config.issuer, "aud": row.client_id}

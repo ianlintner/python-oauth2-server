@@ -117,9 +117,32 @@ async def introspect(request: Request) -> Response:
     config = request.app.state.config
     event_bus = request.app.state.event_bus
 
+    # Hoisted: `mtls_headers` reads `request.headers`/`request.client`, so it
+    # is evaluated exactly once and shared by the unauthenticated-JWT check
+    # below and `ClientService.authenticate`.
+    mtls = mtls_headers(request, config)
+
+    # RFC 9701 §4: a caller that negotiates the JWT-secured introspection
+    # response MUST authenticate. A request presenting NO authentication
+    # mechanism at all (no Authorization header, no client_id/secret/
+    # assertion form fields, no client certificate) is refused with 400
+    # `invalid_request` — there is no client_id to bill to the invalid_client
+    # penalty bucket, so this bypasses `client_auth_failure_response`.
+    if (
+        INTROSPECTION_JWT_MEDIA_TYPE in request.headers.get("accept", "")
+        and not request.headers.get("authorization")
+        and not form.get("client_id")
+        and not form.get("client_secret")
+        and not form.get("client_assertion")
+        and mtls == (None, None)
+    ):
+        return oauth_error(
+            "invalid_request", "caller authentication is required for JWT introspection", 400
+        )
+
     try:
         client = await ClientService.from_app(request.app.state).authenticate(
-            form, request.headers.get("authorization"), mtls=mtls_headers(request, config)
+            form, request.headers.get("authorization"), mtls=mtls
         )
     except OAuthError as exc:
         return client_auth_failure_response(request, form, exc)
