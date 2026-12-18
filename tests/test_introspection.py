@@ -114,6 +114,21 @@ async def test_revoke_cross_client_preserves_token(client_app):
     assert introspect_resp.json()["active"] is True
 
 
+async def test_revoke_cross_client_refresh_preserves_token_family(client_app):
+    await seed_client(client_app.storage, client_id="client2", client_secret="s3cret2")
+    issued, _ = await run_code_flow(client_app)
+    assert issued.status_code == 200
+    tokens = issued.json()
+
+    resp = await post_revoke(client_app, tokens["refresh_token"], basic_auth=("client2", "s3cret2"))
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+    for name in ("refresh_token", "access_token"):
+        owner = await post_introspect(client_app, tokens[name])
+        assert owner.status_code == 200
+        assert owner.json()["active"] is True
+
+
 async def test_revoke_unknown_token_returns_200(client_app):
     resp = await post_revoke(client_app, "unknown-token-value", basic_auth=("client1", "s3cret"))
     assert resp.status_code == 200
