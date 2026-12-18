@@ -17,7 +17,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from oauth2_server.bootstrap import seed_admin_user, warn_tls_clients_without_subject_dn
 from oauth2_server.config import Config
 from oauth2_server import clock, conformance_sut
-from oauth2_server.conformance import apply_seed, seed_from_env
+from oauth2_server.conformance import ConformanceError, apply_seed, seed_from_env
 from oauth2_server.conformance_mtls import mtls_config_from_env, start_mtls_proxy
 from oauth2_server.keys import seed_keyset
 from oauth2_server.middleware import (
@@ -359,7 +359,8 @@ def build() -> FastAPI:
         mtls_proxy = None
         try:
             if conformance_mtls is not None:
-                assert proxy_token is not None
+                if not proxy_token:
+                    raise ConformanceError("Conformance mTLS requires a proxy token")
                 mtls_proxy = await start_mtls_proxy(
                     conformance_mtls,
                     upstream_url=f"http://127.0.0.1:{config.port}",

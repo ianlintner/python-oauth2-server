@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 
 THUMBPRINT_HEADER = "x-client-cert-thumbprint"
 SUBJECT_DN_HEADER = "x-ssl-client-s-dn"
-INTERNAL_PROXY_TOKEN_HEADER = "x-internal-mtls-proxy-token"
+# Header name only; build() generates the secret at runtime.
+INTERNAL_PROXY_TOKEN_HEADER = "x-internal-mtls-proxy-token"  # nosec B105
 
 
 class _HasHeaders(Protocol):

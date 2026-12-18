@@ -151,5 +151,5 @@ def test_the_checked_in_manifest_is_valid():
         "sender-constrained",
         "operations",
     ]
-    assert manifest["contract"] == "c10e6d15c9d3f5fd666d847365a3d97c7cb0c463"
+    assert manifest["contract"] == "bfb458548d51f820c877aaad6e572628476a9503"
     assert manifest["deviations"] == []

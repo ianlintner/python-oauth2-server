@@ -356,6 +356,20 @@ async def test_userinfo_requires_the_same_client_certificate(live, bundle):
             assert (await other.get("/oauth/userinfo", headers=headers)).status_code == 401
 
 
+@pytest.mark.parametrize("missing_token", [None, ""])
+async def test_missing_proxy_token_aborts_startup(configured, monkeypatch, missing_token):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "oauth2_server.app.secrets", SimpleNamespace(token_hex=lambda size: missing_token)
+    )
+    app = build()
+    with pytest.raises(ConformanceError, match="proxy token"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("started without a proxy token")
+    assert app.state.http_client.is_closed
+
+
 async def test_bind_failure_aborts_startup(configured, monkeypatch):
     with socket.create_server(("127.0.0.1", 0)) as busy:
         monkeypatch.setenv(PREFIX + "ADDR", f"127.0.0.1:{busy.getsockname()[1]}")
