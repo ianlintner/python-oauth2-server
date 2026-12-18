@@ -1,10 +1,4 @@
-"""Phase 4c Task 1 shared infrastructure: mTLS header plumbing (divergence
-47 — proxy-supplied client-certificate headers are read ONLY when
-`trust_proxy_headers` is enabled) and the shared unverified-claims decoder.
-
-Plumbing only: no request behavior changes yet — the mTLS tuple is threaded
-into `ClientService.authenticate` but not acted on (Task 2).
-"""
+"""Proxy trust boundaries, certificate authentication and token binding."""
 
 from __future__ import annotations
 
@@ -59,6 +53,33 @@ def _config(**overrides) -> Config:
 
 def test_mtls_headers_ignored_without_trust_proxy():
     assert mtls_headers(_request(MTLS_HEADERS), _config()) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "peer, token, trusted",
+    [
+        ("127.0.0.1", b"local", True),
+        ("::1", b"local", True),
+        ("127.0.0.1", None, False),
+        ("127.0.0.1", b"wrong", False),
+        ("127.0.0.1", b"\xff", False),
+        ("192.0.2.1", b"local", False),
+        (None, b"local", False),
+    ],
+)
+def test_internal_mtls_proxy_requires_loopback_and_secret(peer, token, trusted):
+    from types import SimpleNamespace
+
+    request = _request(MTLS_HEADERS)
+    request.scope["app"] = SimpleNamespace(
+        state=SimpleNamespace(conformance_mtls_proxy_token="local")
+    )
+    if peer:
+        request.scope["client"] = (peer, 12345)
+    if token is not None:
+        request.scope["headers"].append((b"x-internal-mtls-proxy-token", token))
+    expected = ("abc123", "CN=client1,O=Example") if trusted else (None, None)
+    assert mtls_headers(request, _config()) == expected
 
 
 def test_mtls_headers_read_with_trust_proxy():

@@ -100,7 +100,7 @@ jobs:
     env:
       # The contract's example seed advertises http://localhost:8080; driving
       # the runner on the host loopback leaves 8080 free on the runner VM.
-      CONFORMANCE_REF: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463
+      CONFORMANCE_REF: bfb458548d51f820c877aaad6e572628476a9503
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,6 +130,9 @@ jobs:
         run: |
           set -euo pipefail
           CONTRACT="$GITHUB_WORKSPACE/oauth2-conformance"
+          python3 "$CONTRACT/examples/mtls/generate.py" \
+            --out "$RUNNER_TEMP/mtls-fixtures" --seed "$CONTRACT/examples/seed.yaml" \
+            --base-url https://127.0.0.1:8443
           SUT=""
           trap 'kill $SUT 2>/dev/null || true' EXIT
           # A fresh SUT per profile: the invalid-client limiter (5 failed
@@ -147,6 +150,15 @@ jobs:
           fi
           start_sut() {
             provider_endpoint_env=()
+            mtls_env=()
+            if [ "$1" = sender-constrained ]; then
+              mtls_env=(
+                OAUTH2_CONFORMANCE_MTLS_ADDR=127.0.0.1:8443
+                OAUTH2_CONFORMANCE_MTLS_CERT="$RUNNER_TEMP/mtls-fixtures/server.pem"
+                OAUTH2_CONFORMANCE_MTLS_KEY="$RUNNER_TEMP/mtls-fixtures/server.key.pem"
+                OAUTH2_CONFORMANCE_MTLS_BASE_URL=https://127.0.0.1:8443
+              )
+            fi
             if [ "$1" = operations ] && [ -n "$mock_origin" ]; then
               case "$mock_origin" in
                 http://127.0.0.1:*|http://localhost:*) ;;
@@ -165,12 +177,17 @@ jobs:
             OAUTH2_JWT_SECRET=conformance-ci-secret-0123456789abcdef \
             OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client \
             OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret \
-            "${provider_endpoint_env[@]}" \
+            ${provider_endpoint_env[@]+"${provider_endpoint_env[@]}"} \
+            ${mtls_env[@]+"${mtls_env[@]}"} \
             uv run python -m oauth2_server > "sut-$1.log" 2>&1 &
             SUT=$!
             ready=0
             for i in $(seq 1 60); do
-              if curl -fsS http://localhost:8080/ready >/dev/null 2>&1; then ready=1; break; fi
+              if curl -fsS http://localhost:8080/ready >/dev/null 2>&1 &&
+                { [ "$1" != sender-constrained ] || curl -fsS --cacert "$RUNNER_TEMP/mtls-fixtures/ca.pem" https://127.0.0.1:8443/health >/dev/null 2>&1; }; then
+                ready=1
+                break
+              fi
               sleep 0.5
             done
             if [ "$ready" != 1 ]; then
@@ -194,17 +211,18 @@ jobs:
           contract="$(uv run python -c 'import yaml; print(yaml.safe_load(open("conformance.yaml"))["contract"])')"
           for profile in $profiles; do
             start_sut "$profile"
-            # The operations metrics scenarios need the portable family-name
-            # map; other profiles leave the runner's arguments unchanged.
+            # Keep the operations mock IdP and metrics map separate from TLS fixtures.
             sut_config_args=()
             if [ "$profile" = operations ]; then
               sut_config_args=(--sut-config "$GITHUB_WORKSPACE/conformance/sut-config.operations.yaml")
+            elif [ "$profile" = sender-constrained ]; then
+              sut_config_args=(--sut-config "$RUNNER_TEMP/mtls-fixtures/sut-config.yaml")
             fi
             pnpm --dir "$CONTRACT/runner" -s conformance run --base-url http://localhost:8080 \
               --scenarios "$CONTRACT/scenarios" --profile "$profile" \
               --implementation python-oauth2-server --contract "$contract" \
               --report "$GITHUB_WORKSPACE/conformance-${profile}.json" \
-              "${sut_config_args[@]}" || true
+              ${sut_config_args[@]+"${sut_config_args[@]}"} || true
             stop_sut
           done
       - name: Gate each report against declared deviations

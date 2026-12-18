@@ -5,16 +5,13 @@ reaches the app only as headers the proxy sets: `X-Client-Cert-Thumbprint`
 (base64url SHA-256 of the DER certificate) and `X-SSL-Client-S-DN` (the
 certificate subject DN).
 
-Divergence 47 (deliberate, security-motivated): unlike Rust — which reads
-these headers unconditionally — this port returns `(None, None)` unless
-`config.trust_proxy_headers` is enabled. Without a trusted proxy in front,
-any client could simply send the headers itself and forge a certificate
-binding. This matches the conditional gate already applied to
-`X-Forwarded-For` in `middleware_ratelimit.py::client_ip`.
+Outside the authenticated conformance loopback proxy, these headers require
+explicit proxy trust. Otherwise any client could forge a certificate binding.
 """
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol
@@ -24,6 +21,8 @@ if TYPE_CHECKING:
 
 THUMBPRINT_HEADER = "x-client-cert-thumbprint"
 SUBJECT_DN_HEADER = "x-ssl-client-s-dn"
+# Header name only; build() generates the secret at runtime.
+INTERNAL_PROXY_TOKEN_HEADER = "x-internal-mtls-proxy-token"  # nosec B105
 
 
 class _HasHeaders(Protocol):
@@ -82,18 +81,30 @@ def peer_in_trusted_proxies(peer_host: str | None, cidrs: Sequence[str]) -> bool
 def mtls_headers(request: _HasHeaders, config: Config) -> tuple[str | None, str | None]:
     """Return `(thumbprint, subject_dn)` from the proxy's mTLS headers.
 
-    Both are `None` unless `config.trust_proxy_headers` is true (divergence
-    47) and, when `config.trusted_proxy_cidrs` is non-empty, the TCP peer is
-    inside one of those ranges. An empty or whitespace-only thumbprint reads
+    The internal listener authenticates each request independently of the
+    operator's proxy trust settings. An empty or whitespace-only thumbprint reads
     as `None`; the DN is returned verbatim and only an exactly-empty value
     reads as `None`, so the Subject DN comparison stays byte-exact.
     """
+    scope = getattr(request, "scope", None)
+    app = scope.get("app") if isinstance(scope, Mapping) else None
+    proxy_token = getattr(getattr(app, "state", None), "conformance_mtls_proxy_token", None)
+    client = getattr(request, "client", None)
+    peer_host = client.host if client is not None else None
+    if (
+        isinstance(proxy_token, str)
+        and proxy_token
+        and peer_in_trusted_proxies(peer_host, ("127.0.0.1/32", "::1/128"))
+        and hmac.compare_digest(
+            request.headers.get(INTERNAL_PROXY_TOKEN_HEADER, "").encode("utf-8"),
+            proxy_token.encode("utf-8"),
+        )
+    ):
+        return (_thumbprint_header(request), _subject_dn_header(request))
     if not config.trust_proxy_headers:
         return (None, None)
-    if config.trusted_proxy_cidrs:
-        client = getattr(request, "client", None)
-        if not peer_in_trusted_proxies(
-            client.host if client is not None else None, config.trusted_proxy_cidrs
-        ):
-            return (None, None)
+    if config.trusted_proxy_cidrs and not peer_in_trusted_proxies(
+        peer_host, config.trusted_proxy_cidrs
+    ):
+        return (None, None)
     return (_thumbprint_header(request), _subject_dn_header(request))

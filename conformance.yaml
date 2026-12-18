@@ -2,38 +2,24 @@
 # `oauth2-conformance` runner contract
 # (https://github.com/ianlintner/oauth2-conformance).
 #
-# Pinned contract commit: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463
-# (contract main after SUT interface v2 (PRs #24, #33, #37): seeded client jwks,
-# test-clock / dpop-nonce-mode / restart / multi-instance / mtls capability
-# advertisement and runner helpers, plus #36 (core.authorize.iss-form-urlencoded,
-# RFC 9207 2.1 raw-Location iss encoding) and #34 (token-lifecycle/hardening
-# security-review batch 1). Bumped to C-06 close commit c10e6d15 (PR #47), which
-# adds the `operations` profile (15 stable, 12 draft) and C-STAB promotions in
-# oidc-basic/sender-constrained. The `conformance` CI job starts a fresh SUT per
-# profile because the invalid-client limiter is process state. Also pinned as CONFORMANCE_REF in the
-# `conformance` job of .github/workflows/ci.yml; the manifest schema has no
-# field for a commit, so the two are kept in sync by hand).
+# Pinned contract commit: bfb458548d51f820c877aaad6e572628476a9503
+# Keep `contract` in sync with CONFORMANCE_REF in .github/workflows/ci.yml.
+# CI starts a fresh SUT per profile to isolate the invalid-client limiter,
+# generated TLS fixtures and mock IdP settings.
 #
-# SUT interface v2 (this port): seed `jwks` + private_key_jwt, `test-clock` and
-# `dpop-nonce-mode` are implemented and advertised at
-# GET /conformance/capabilities (conformance mode only). `restart`,
-# `multi-instance` and `mtls` are NOT implemented and NOT advertised, so the
-# scenarios needing them stay draft/deferred here.
+# SUT interface v2: GET /conformance/capabilities advertises `test-clock`,
+# `dpop-nonce-mode`, `storage-fault` and `provider-base-url-configurable`.
+# `mtls` and its HTTPS base URL appear only with the optional loopback
+# listener configured. `restart` and `multi-instance` remain unimplemented.
 #
 # Every profile listed under `profiles` MUST pass in the `conformance` CI job.
 #
-# extended-grants: only the seven `stable` device scenarios are claimed. The 43
-# `draft` extended-grants scenarios (PAR, registration, JAR, RAR, exchange,
-# assertions) and the remaining device drafts (expired-token,
-# slow-down-on-fast-polling, repeated-param-rejected, unknown-client) are NOT
-# claimed; they are deferred in the runner and are follow-up cards. Claiming the
-# profile is required to run it; the gate below still enforces that no stable
-# scenario fails.
+# extended-grants: stable coverage includes seven device scenarios and PAR
+# request-uri-single-use. Draft scenarios are not claimed.
 #
-# sender-constrained: only the seven `stable` DPoP scenarios are claimed and run
-# (htm-binding, htu-binding, iat-stale, jti-replay, jti-required, token-type-dpop,
-# typ-header). The 28 `draft` DPoP/mTLS/abuse scenarios are not gated and are
-# follow-up cards (some already pass here, the rest are deferred by the runner).
+# sender-constrained: stable scenarios include RFC 8705 certificate binding,
+# resource certificate matching and tls_client_auth subject DN checks. Only
+# this profile uses the generated mTLS runner configuration.
 #
 # Deviations: none. The six token-lifecycle scenarios and the device access-denied
 # scenario the contract records as `reference-deviation` (RFC wins over the Rust
@@ -68,7 +54,7 @@
 # differences; none is asserted by a claimed stable scenario at c10e6d1, so no
 # deviation is declared for them (see the PR body for the reconciliation).
 implementation: python-oauth2-server
-contract: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463
+contract: bfb458548d51f820c877aaad6e572628476a9503
 profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations]
 endpoint: http://localhost:8080
 deviations: []
