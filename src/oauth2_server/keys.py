@@ -101,7 +101,7 @@ def generate_signing_key(algorithm: str, kid: str) -> SigningKey:
     if algorithm == "HS256":
         material = secrets.token_bytes(48)
     elif algorithm == "RS256":
-        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
         material = private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,

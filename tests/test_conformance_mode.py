@@ -8,6 +8,7 @@ non-interactive login -> authorize flow through the real `build()` factory.
 
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import jwt
@@ -18,7 +19,7 @@ from oauth2_server import conformance
 from oauth2_server.app import build, create_app
 from oauth2_server.config import Config
 from oauth2_server.conformance import ConformanceError, Seed
-from oauth2_server.keys import KeySet
+from oauth2_server.keys import KeySet, rsa_public_key
 from oauth2_server.services.credential_storage import verify_client_secret
 from tests.helpers import PKCE_CHALLENGE, make_storage
 
@@ -219,7 +220,10 @@ def test_rejects_schema_violations(text, needle):
             ),
             "method none",
         ),
-        (VALID.replace("client_secret_basic", "tls_client_auth"), "token_endpoint_auth_method"),
+        (
+            VALID.replace("client_secret_basic", "self_signed_tls_client_auth"),
+            "token_endpoint_auth_method",
+        ),
         (
             VALID.replace(
                 "grant_types: [authorization_code, refresh_token]", "grant_types: [implicit]"
@@ -366,6 +370,14 @@ def conformance_env(monkeypatch, seed_file):
     monkeypatch.setenv("OAUTH2_CONFORMANCE_SEED", str(seed_file))
     monkeypatch.setenv("OAUTH2_ENV", "test")
     monkeypatch.delenv("OAUTH2_DATABASE_URL", raising=False)
+    monkeypatch.delenv("OAUTH2_ID_TOKEN_ALG", raising=False)
+    for var in (
+        "OAUTH2_CONFORMANCE_MTLS_ADDR",
+        "OAUTH2_CONFORMANCE_MTLS_CERT",
+        "OAUTH2_CONFORMANCE_MTLS_KEY",
+        "OAUTH2_CONFORMANCE_MTLS_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
     return monkeypatch
 
 
@@ -829,3 +841,367 @@ async def test_apply_stores_inline_jwks_for_private_key_jwt():
     assert json.loads(client.jwks) == {"keys": [json.loads(_JWK)]}
     # a client without jwks keeps the empty default
     assert (await storage.get_client("client-a")).jwks == ""
+
+
+# -- Seed v1 compatibility (R-11/1) ------------------------------------------
+
+
+def _ca_pem() -> str:
+    """A self-signed CA certificate, generated locally (no fixture files)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa as crypto_rsa
+    from cryptography.x509.oid import NameOID
+
+    key = crypto_rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "conformance-ca")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+
+def _seed_v1(ca: str) -> str:
+    """Inline self-contained Seed v1 YAML covering the full contract shape."""
+    indented_ca = "".join(f"    {line}\n" for line in ca.strip().splitlines())
+    return f"""seed_version: 1
+issuer: http://localhost:8080
+mtls:
+  client_ca: |
+{indented_ca}protected_resources:
+  - resource: https://api-a.example/resource
+    scopes: [read]
+    allowed_clients: [client-cc]
+  - resource: https://api-b.example/resource
+    scopes: []
+    allowed_clients: []
+clients:
+  - client_id: client-mtls
+    token_endpoint_auth_method: tls_client_auth
+    tls_client_auth_subject_dn: CN=client-mtls,O=oauth2-conformance
+    tls_client_certificate_bound_access_tokens: true
+    redirect_uris: [https://client.example/callback]
+    grant_types: [authorization_code, refresh_token]
+  - client_id: client-cc
+    client_secret: unit-test-secret
+    token_endpoint_auth_method: client_secret_basic
+    redirect_uris: [https://client.example/callback]
+    grant_types: [urn:ietf:params:oauth:grant-type:token-exchange, client_credentials]
+    id_token_signed_response_alg: RS256
+    introspection_signed_response_alg: RS256
+    backchannel_logout_uri: https://client.example/backchannel
+    backchannel_logout_session_required: true
+    frontchannel_logout_uri: https://client.example/frontchannel
+    frontchannel_logout_session_required: true
+    post_logout_redirect_uris: [https://client.example/logout]
+users:
+  - username: alice
+    password: test-only-password
+    acr_levels: [urn:mace:incommon:iap:silver]
+    auto_approve_clients: [client-mtls, client-cc]
+"""
+
+
+async def test_seed_v1_happy_path_parses_and_applies(tmp_path):
+    ca = _ca_pem()
+    text = _seed_v1(ca)
+    seed = Seed.parse(text)
+    assert seed.seed_version == 1
+    assert seed.mtls is not None
+    assert seed.mtls.client_ca.startswith("-----BEGIN CERTIFICATE-----")
+    assert len(seed.protected_resources) == 2
+    assert [e.resource for e in seed.protected_resources] == [
+        "https://api-a.example/resource",
+        "https://api-b.example/resource",
+    ]
+    mtls_client = next(c for c in seed.clients if c.client_id == "client-mtls")
+    assert mtls_client.tls_client_auth_subject_dn == "CN=client-mtls,O=oauth2-conformance"
+    assert mtls_client.tls_client_certificate_bound_access_tokens is True
+    assert seed.users[0].acr_levels == ["urn:mace:incommon:iap:silver"]
+
+    path = tmp_path / "seed.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert Seed.load(path).mtls is not None
+
+    storage = await make_storage()
+    applied = await conformance.apply_seed(seed, storage, KeySet())
+    stored_mtls = await storage.get_client("client-mtls")
+    assert stored_mtls.tls_client_certificate_subject_dn == "CN=client-mtls,O=oauth2-conformance"
+    stored_cc = await storage.get_client("client-cc")
+    assert stored_cc.resources == "[]", "protected_resources are parse-only in R-11"
+    assert stored_cc.grant_type_list() == [
+        "urn:ietf:params:oauth:grant-type:token-exchange",
+        "client_credentials",
+    ]
+    assert stored_cc.backchannel_logout_uri == "https://client.example/backchannel"
+    assert stored_cc.backchannel_logout_session_required is True
+    assert stored_cc.frontchannel_logout_uri == "https://client.example/frontchannel"
+    assert stored_cc.frontchannel_logout_session_required is True
+    assert json.loads(stored_cc.post_logout_redirect_uris) == ["https://client.example/logout"]
+    # An explicitly seeded RS256 key suppresses auto-provisioning.
+    assert [k.kid for k in applied.signing_keys] == ["seed-rs256"]
+    assert any(k.algorithm == "RS256" for k in applied.signing_keys)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["seed_version: 2\n", "seed_version: true\n", "seed_version: '1'\n", "seed_version: null\n"],
+)
+def test_seed_v1_rejects_bad_seed_version(value):
+    _rejects(VALID + value, "seed_version")
+
+
+def test_seed_v1_accepts_seed_version_one():
+    assert Seed.parse(VALID + "seed_version: 1\n").seed_version == 1
+
+
+@pytest.mark.parametrize(
+    ("fragment", "needle"),
+    [
+        ("mtls:\n  client_ca: not-a-pem\n", "CERTIFICATE"),
+        (
+            "mtls:\n  client_ca: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----'\n",
+            "PEM",
+        ),
+        ("mtls:\n  client_ca_extra: x\n", "unknown field"),
+    ],
+)
+def test_seed_v1_rejects_bad_mtls(fragment, needle):
+    _rejects(VALID + fragment, needle)
+
+
+def test_seed_v1_rejects_private_key_bundle_in_mtls():
+    pem = _ca_pem()
+    mixed = (
+        pem + "-----BEGIN " + "PRIVATE KEY" + "-----\nAAAA\n-----END " + "PRIVATE KEY" + "-----\n"
+    )
+    indented = "".join(f"    {line}\n" for line in mixed.strip().splitlines())
+    _rejects(VALID + f"mtls:\n  client_ca: |\n{indented}", "private key material")
+
+
+@pytest.mark.parametrize(
+    ("resource", "needle"),
+    [
+        ("https://api.example", "resource"),
+        ("urn:example:api", "resource"),
+        ("https://api.example/path#frag", "resource"),
+        ("not a uri", "resource"),
+    ],
+)
+def test_seed_v1_rejects_bad_protected_resource_uri(resource, needle):
+    fragment = (
+        "protected_resources:\n"
+        f"  - resource: '{resource}'\n"
+        "    scopes: [read]\n"
+        "    allowed_clients: [client-a]\n"
+    )
+    _rejects(VALID + fragment, needle)
+
+
+def test_seed_v1_rejects_duplicate_protected_resource():
+    entry = (
+        "  - resource: https://api.example/path\n"
+        "    scopes: [read]\n"
+        "    allowed_clients: [client-a]\n"
+    )
+    fragment = (
+        "protected_resources:\n" + entry + "  - resource: https://api.example/path\n"
+        "    scopes: [write]\n"
+        "    allowed_clients: []\n"
+    )
+    _rejects(VALID + fragment, "duplicate")
+
+
+def test_seed_v1_rejects_unknown_protected_resource_field():
+    fragment = (
+        "protected_resources:\n"
+        "  - resource: https://api.example/path\n"
+        "    scopes: [read]\n"
+        "    allowed_clients: [client-a]\n"
+        "    bogus: 1\n"
+    )
+    _rejects(VALID + fragment, "unknown")
+
+
+@pytest.mark.parametrize(
+    ("client_fragment", "needle"),
+    [
+        (
+            "    tls_client_auth_subject_dn: ''\n",
+            "tls_client_auth_subject_dn",
+        ),
+        (
+            "    client_secret: shared-secret\n",
+            "client_secret",
+        ),
+    ],
+)
+def test_seed_v1_tls_client_auth_requires_dn_and_no_secret(client_fragment, needle):
+    text = VALID.replace(
+        "    token_endpoint_auth_method: client_secret_basic\n",
+        "    token_endpoint_auth_method: tls_client_auth\n"
+        "    tls_client_auth_subject_dn: CN=client-mtls\n" + client_fragment,
+    )
+    _rejects(text, needle)
+
+
+@pytest.mark.parametrize(
+    ("dn", "needle"),
+    [
+        ('"CN=x\\tCN=y"', "control characters"),
+        ("CN=" + "a" * 2003, "at most 1024"),
+    ],
+)
+def test_seed_v1_tls_client_auth_dn_shares_registration_shape_rules(dn, needle):
+    # The Subject DN is compared byte-exactly against the proxy's
+    # X-SSL-Client-S-DN header, so it must pass the same shared shape check
+    # (no control characters, <= 1024 chars) as RFC 7591 / the admin API.
+    text = VALID.replace(
+        "  - client_id: client-a\n"
+        "    client_secret: test-only-secret\n"
+        "    token_endpoint_auth_method: client_secret_basic\n",
+        "  - client_id: client-a\n"
+        "    token_endpoint_auth_method: tls_client_auth\n"
+        f"    tls_client_auth_subject_dn: {dn}\n",
+    )
+    _rejects(text, needle)
+
+
+@pytest.mark.parametrize("alg", ["ES256", "ML-DSA-44", "HS256", "none"])
+@pytest.mark.parametrize(
+    "field", ["id_token_signed_response_alg", "introspection_signed_response_alg"]
+)
+def test_seed_v1_rejects_unsupported_client_signing_alg(field, alg):
+    text = VALID.replace("client_id: client-a", f"client_id: client-a\n    {field}: {alg}")
+    _rejects(text, "alg")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("backchannel_logout_uri", "ftp://client.example/cb"),
+        ("frontchannel_logout_uri", "https://client.example/cb#frag"),
+        ("post_logout_redirect_uris", "['ftp://client.example/logout']"),
+        ("backchannel_logout_session_required", "'not-a-bool'"),
+        ("frontchannel_logout_session_required", "'not-a-bool'"),
+        ("tls_client_certificate_bound_access_tokens", "'not-a-bool'"),
+    ],
+)
+def test_seed_v1_rejects_bad_logout_and_mtls_client_fields(field, value):
+    text = VALID.replace("client_id: client-a", f"client_id: client-a\n    {field}: {value}")
+    _rejects(text, "client")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        # backchannel_logout_uri is POSTed to by the server, so it needs the
+        # https + public-host (SSRF-class) guard, not the lax http(s) regex.
+        ("backchannel_logout_uri", "http://169.254.169.254/latest"),
+        ("backchannel_logout_uri", "http://127.0.0.1:8081/x"),
+        ("backchannel_logout_uri", "https://localhost/x"),
+        ("backchannel_logout_uri", "https://169.254.169.254/x"),
+        # Same loopback/private-host rejection for the redirect-style URIs.
+        ("frontchannel_logout_uri", "http://169.254.169.254/x"),
+        ("post_logout_redirect_uris", "['http://169.254.169.254/x']"),
+        ("post_logout_redirect_uris", "['http://example.com/x']"),
+    ],
+)
+def test_seed_v1_rejects_private_or_non_https_logout_targets(field, value):
+    text = VALID.replace("client_id: client-a", f"client_id: client-a\n    {field}: {value}")
+    _rejects(text, "client")
+
+
+def test_seed_v1_rejects_reserved_rs256_kid_on_non_rs256_key():
+    text = VALID + "signingKeys:\n  - {kid: seed-rs256, alg: HS256}\n"
+    _rejects(text, "reserved")
+
+
+def test_seed_v1_rejects_private_jwk_member():
+    _pkj_with_priv = _pkj_seed(
+        jwks='{"keys": [{"kty": "RSA", "priv": "AQ", "n": "AQAB", "e": "AQAB"}]}'
+    )
+    _rejects(_pkj_with_priv, "private")
+
+
+@pytest.mark.parametrize("keys_section", ["", "signingKeys:\n  - {kid: hs-only, alg: HS256}\n"])
+async def test_auto_provisions_rs256_when_not_seeded(keys_section):
+    seed = Seed.parse(VALID + keys_section)
+    keyset = KeySet()
+    applied = await conformance.apply_seed(seed, await make_storage(), keyset)
+    rs = [k for k in applied.signing_keys if k.algorithm == "RS256"]
+    assert [k.kid for k in rs] == ["seed-rs256"]
+    assert keyset.current_for_alg("RS256").kid == "seed-rs256"
+    assert rsa_public_key(rs[0].key_material).public_numbers().n.bit_length() == 3072
+
+
+async def test_explicit_rs256_key_suppresses_auto_provisioning():
+    seed = Seed.parse(
+        VALID + "signingKeys:\n  - {kid: explicit-rs, alg: RS256}\n  - {kid: hs, alg: HS256}\n"
+    )
+    applied = await conformance.apply_seed(seed, await make_storage(), KeySet())
+    assert [k.kid for k in applied.signing_keys] == ["explicit-rs", "hs"]
+
+
+async def test_conformance_mode_aligns_id_token_alg_and_discovery(monkeypatch, tmp_path):
+    path = tmp_path / "seed.yaml"
+    path.write_text(VALID, encoding="utf-8")
+    monkeypatch.setenv("OAUTH2_JWT_SECRET", SECRET)
+    monkeypatch.setenv("OAUTH2_CONFORMANCE_MODE", "1")
+    monkeypatch.setenv("OAUTH2_CONFORMANCE_SEED", str(path))
+    monkeypatch.setenv("OAUTH2_ENV", "test")
+    monkeypatch.delenv("OAUTH2_ID_TOKEN_ALG", raising=False)
+    monkeypatch.delenv("OAUTH2_DATABASE_URL", raising=False)
+    app = build()
+    async with app.router.lifespan_context(app), await _started_client(app) as client:
+        assert app.state.keyset.current_for_alg("RS256").kid == "seed-rs256"
+        assert app.state.config.id_token_alg == "RS256"
+        discovery = (await client.get("/.well-known/openid-configuration")).json()
+        assert discovery["id_token_signing_alg_values_supported"] == ["RS256"]
+        assert discovery["request_object_signing_alg_values_supported"] == ["RS256"]
+        from oauth2_server.models import IdTokenClaims
+        from oauth2_server.security import encode_id_token
+
+        now = int(datetime.now(UTC).timestamp())
+        claims = IdTokenClaims(
+            iss="http://localhost:8080", sub="user-id", aud="client-a", exp=now + 600, iat=now
+        )
+        token = encode_id_token(claims, SECRET, config=app.state.config, keyset=app.state.keyset)
+        assert jwt.get_unverified_header(token)["alg"] == "RS256"
+        assert jwt.get_unverified_header(token)["kid"] == "seed-rs256"
+
+
+async def test_non_conformance_default_id_token_alg_is_hs256(monkeypatch):
+    monkeypatch.setenv("OAUTH2_JWT_SECRET", SECRET)
+    monkeypatch.delenv("OAUTH2_CONFORMANCE_MODE", raising=False)
+    monkeypatch.delenv("OAUTH2_ID_TOKEN_ALG", raising=False)
+    app = build()
+    async with app.router.lifespan_context(app), await _started_client(app) as client:
+        assert app.state.config.id_token_alg == "HS256"
+        discovery = (await client.get("/.well-known/openid-configuration")).json()
+        assert discovery["id_token_signing_alg_values_supported"] == ["HS256"]
+
+
+async def test_explicit_id_token_alg_override_is_respected(monkeypatch, tmp_path):
+    path = tmp_path / "seed.yaml"
+    path.write_text(VALID, encoding="utf-8")
+    monkeypatch.setenv("OAUTH2_JWT_SECRET", SECRET)
+    monkeypatch.setenv("OAUTH2_CONFORMANCE_MODE", "1")
+    monkeypatch.setenv("OAUTH2_CONFORMANCE_SEED", str(path))
+    monkeypatch.setenv("OAUTH2_ENV", "test")
+    monkeypatch.setenv("OAUTH2_ID_TOKEN_ALG", "HS256")
+    monkeypatch.delenv("OAUTH2_DATABASE_URL", raising=False)
+    app = build()
+    async with app.router.lifespan_context(app), await _started_client(app) as client:
+        assert app.state.config.id_token_alg == "HS256"
+        discovery = (await client.get("/.well-known/openid-configuration")).json()
+        assert discovery["id_token_signing_alg_values_supported"] == ["HS256"]
