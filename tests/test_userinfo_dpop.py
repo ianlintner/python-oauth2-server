@@ -35,7 +35,10 @@ CERT_THUMBPRINT = "Zm9vYmFyLXRodW1icHJpbnQtMzItYnl0ZXMtYjY0dQ"
 OTHER_THUMBPRINT = "b3RoZXItdGh1bWJwcmludC0zMi1ieXRlcy1iNjR1Cg"
 
 DPOP_CHALLENGE = 'DPoP error="invalid_token"'
-BEARER_CHALLENGE = 'Bearer error="invalid_token"'
+BEARER_CHALLENGE = (
+    'Bearer error="invalid_token", '
+    'resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource"'
+)
 
 
 def ath_for(access_token: str) -> str:
@@ -236,7 +239,10 @@ async def test_unknown_scheme_still_missing_token():
 
         rejected = await _userinfo(client_app, token, scheme="Basic")
         assert rejected.status_code == 401
-        assert rejected.headers["www-authenticate"] == "Bearer"
+        assert (
+            rejected.headers["www-authenticate"]
+            == 'Bearer resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource"'
+        )
         assert rejected.json()["error_description"] == "Missing access token"
 
 

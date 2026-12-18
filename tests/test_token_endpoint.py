@@ -118,7 +118,14 @@ async def test_token_endpoint_rejects_duplicate_parameter(client_app):
     for body, url in (
         ("grant_type=client_credentials&grant_type=client_credentials", "/oauth/token"),
         ("grant_type=client_credentials&scope=a&scope=b", "/oauth/token"),
-        ("grant_type=client_credentials&resource=x:a&resource=x:b", "/oauth/token"),
+        (
+            "grant_type=client_credentials&resource=https://api.example/a",
+            "/oauth/token?resource=https://api.example/b",
+        ),
+        (
+            "grant_type=client_credentials",
+            "/oauth/token?resource=https://api.example/a&resource=https://api.example/b",
+        ),
         ("grant_type=client_credentials", "/oauth/token?scope=a&scope=b"),
         ("grant_type=client_credentials&scope=a", "/oauth/token?scope=a"),
     ):

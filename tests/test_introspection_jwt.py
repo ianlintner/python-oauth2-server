@@ -209,6 +209,40 @@ async def test_rfc9701_public_client_still_gets_json_without_the_jwt_accept(clie
     assert resp.json() == {"active": False}
 
 
+async def test_rfc9701_unauthenticated_jwt_introspection_returns_400(client_app):
+    """RFC 9701 §4: a JWT-negotiating caller with NO authentication mechanism
+    at all gets 400 invalid_request (not 401) — there is no client_id to bill
+    to the invalid_client penalty bucket."""
+    resp = await client_app.post(
+        "/oauth/introspect",
+        data={"token": "not-a-real-token"},
+        headers={"Accept": JWT_MEDIA_TYPE},
+    )
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["error"] == "invalid_request"
+    assert "caller authentication" in body["error_description"]
+
+
+async def test_rfc9701_unauthenticated_plain_json_introspection_keeps_401(client_app):
+    """Without the JWT Accept header, an unauthenticated caller keeps the
+    existing 401 invalid_client path."""
+    resp = await client_app.post("/oauth/introspect", data={"token": "not-a-real-token"})
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error"] == "invalid_client"
+
+
+async def test_rfc9701_wrong_secret_jwt_introspection_keeps_401(jwt_client_app):
+    """A caller that supplies (wrong) client credentials has authenticated; it
+    keeps the 401 invalid_client path, not the 400 shortcut."""
+    access_token = await _client_credentials_token(jwt_client_app)
+    resp = await _introspect(
+        jwt_client_app, access_token, accept=JWT_MEDIA_TYPE, secret="wrong-secret-value"
+    )
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error"] == "invalid_client"
+
+
 async def test_rfc9701_response_has_no_store(jwt_client_app):
     access_token = await _client_credentials_token(jwt_client_app)
     resp = await _introspect(jwt_client_app, access_token, accept=JWT_MEDIA_TYPE)

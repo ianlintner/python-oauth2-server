@@ -10,7 +10,7 @@ request than to debug at the resource server.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 from urllib.parse import urlsplit
 
 from oauth2_server.errors import OAuthError
@@ -74,3 +74,34 @@ def validate_resource_for_client(client: Client, config: Config, value: str | No
     if allowed and resource not in allowed:
         raise OAuthError("invalid_target", "resource is not permitted for this client", 400)
     return resource
+
+
+def validate_resources_for_client(
+    client: Client, config: Config, values: Sequence[object]
+) -> list[str] | None:
+    """Validate a LIST of `resource` indicators (RFC 8707 §2/§3).
+
+    An ABSENT `resource` parameter yields an empty `values` and returns
+    `None` (no resource requested). Anything present — including a single
+    blank `resource=` — proceeds through per-item validation: a non-`str`
+    or blank item is `invalid_target`, every item must satisfy
+    `validate_resource_for_client` (absolute, fragment-free URI, <= 2048
+    chars, and membership in the client/server allow-list), and the result
+    is deduplicated preserving first-seen order.
+    """
+    if len(values) == 0:
+        return None
+    validated: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or item == "" or item.strip() == "":
+            raise OAuthError("invalid_target", _INVALID_TARGET_DESCRIPTION, 400)
+        resource = validate_resource_for_client(client, config, item)
+        # `validate_resource_for_client` returns `None` only for an absent
+        # (None) input; every item here is a non-blank `str`, so the result
+        # is always a validated `str`. Guard defensively rather than relying
+        # on `assert` (which is stripped under `python -O`): a `None` here
+        # would mean a blank/absent item slipped through the check above.
+        if resource is None:  # pragma: no cover - unreachable by the check at :96
+            raise OAuthError("invalid_target", _INVALID_TARGET_DESCRIPTION, 400)
+        validated.append(resource)
+    return list(dict.fromkeys(validated))

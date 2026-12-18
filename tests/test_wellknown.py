@@ -151,7 +151,10 @@ async def test_userinfo_rejects_token_in_query(client_app):
 
     info_resp = await _get_userinfo(client_app, access_token, in_query=True)
     assert info_resp.status_code == 401
-    assert info_resp.headers["www-authenticate"] == "Bearer"
+    assert (
+        info_resp.headers["www-authenticate"]
+        == 'Bearer resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource"'
+    )
 
 
 async def test_userinfo_rejects_revoked_token(client_app):
@@ -170,6 +173,39 @@ async def test_userinfo_rejects_revoked_token(client_app):
     info_resp = await _get_userinfo(client_app, access_token)
     assert info_resp.status_code == 401
     assert info_resp.json()["error"] == "invalid_token"
+    assert info_resp.headers["www-authenticate"] == (
+        'Bearer error="invalid_token", '
+        'resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource"'
+    )
+
+
+async def test_userinfo_invalid_token_www_authenticate_includes_resource_metadata(client_app):
+    """RFC 9728 §5.1: a 401 at /oauth/userinfo for an invalid/foreign token and
+    for a client_credentials (non-user) token carries `resource_metadata` in
+    the `WWW-Authenticate` challenge."""
+    # A garbage token (no storage row) hits wellknown.py:479.
+    garbage = await _get_userinfo(client_app, "not-a-valid-token")
+    assert garbage.status_code == 401
+    assert garbage.headers["www-authenticate"] == (
+        'Bearer error="invalid_token", '
+        'resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource"'
+    )
+
+    # A valid access token with no user binding (client_credentials) hits
+    # wellknown.py:487.
+    basic = base64.b64encode(b"client1:s3cret").decode()
+    cc = await client_app.post(
+        "/oauth/token",
+        data={"grant_type": "client_credentials"},
+        headers={"Authorization": f"Basic {basic}"},
+    )
+    assert cc.status_code == 200, cc.text
+    cc_resp = await _get_userinfo(client_app, cc.json()["access_token"])
+    assert cc_resp.status_code == 401
+    assert cc_resp.headers["www-authenticate"] == (
+        'Bearer error="invalid_token", '
+        'resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource"'
+    )
 
 
 async def test_userinfo_foreign_jwt_rejected_not_500(client_app):

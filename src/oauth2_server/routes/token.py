@@ -69,7 +69,7 @@ from oauth2_server.services.id_token import mint_id_token
 from oauth2_server.services.jwt_bearer_grant import JWT_BEARER_GRANT, redeem_jwt_bearer_assertion
 from oauth2_server.services.mtls import mtls_headers
 from oauth2_server.services.rar import RarError, validate_authorization_details
-from oauth2_server.services.resource import validate_resource_for_client
+from oauth2_server.services.resource import validate_resources_for_client
 from oauth2_server.services.tokens import TokenService
 from oauth2_server import clock
 
@@ -356,11 +356,24 @@ async def token(request: Request) -> ORJSONResponse:
     # Reject a repeated name (body, query string, or across both) before any
     # client authentication or grant dispatch, rather than letting `dict()`
     # silently keep one of the values.
-    seen_keys: set[str] = set()
-    for key, _ in (*request.query_params.multi_items(), *form_data.multi_items()):
-        if key in seen_keys:
+    #
+    # RFC 8707 §2 (multi-`resource`): the ONE exception is a repeated
+    # `resource` FORM field, which encodes a list of resource indicators and
+    # is therefore legal. A repeated `resource` in the QUERY string, or a
+    # `resource` present in BOTH the query string and the form body, is
+    # still a duplicate and rejected here.
+    query_seen: set[str] = set()
+    for key, _ in request.query_params.multi_items():
+        if key in query_seen:
             return oauth_error("invalid_request", "duplicate parameter")
-        seen_keys.add(key)
+        query_seen.add(key)
+    if query_seen & set(form_data.keys()):
+        return oauth_error("invalid_request", "duplicate parameter")
+    form_seen: set[str] = set()
+    for key, _ in form_data.multi_items():
+        if key != "resource" and key in form_seen:
+            return oauth_error("invalid_request", "duplicate parameter")
+        form_seen.add(key)
 
     form = dict(form_data)
     storage = request.app.state.storage
@@ -477,7 +490,7 @@ async def token(request: Request) -> ORJSONResponse:
                 return oauth_error(exc.error, exc.description)
 
         try:
-            resource = validate_resource_for_client(client, config, form.get("resource"))
+            resources = validate_resources_for_client(client, config, form_data.getlist("resource"))
         except OAuthError as exc:
             return oauth_error(exc.error, exc.description, exc.status)
 
@@ -488,7 +501,7 @@ async def token(request: Request) -> ORJSONResponse:
             with_refresh=False,
             cnf=cnf,
             authorization_details=authorization_details,
-            resource=resource,
+            audience=resources,
         )
         request.app.state.metrics.oauth_token_issued_total.inc()
         emit_event(
@@ -716,38 +729,33 @@ async def token(request: Request) -> ORJSONResponse:
         else:
             scope = old_token.scope
 
-        # RFC 8707: `resource` on refresh is taken at face value — there is
-        # no "must be a subset of the originally authorized resources" check
-        # (Rust parity), so a refresh can rebind `aud` to any valid resource.
-        # Validated HERE, before the old token is revoked below: a rejected
-        # value must leave the refresh token usable, otherwise the client's
-        # corrected retry would look like refresh-token reuse and revoke the
-        # entire token family.
-        try:
-            resource = validate_resource_for_client(client, config, form.get("resource"))
-        except OAuthError as exc:
-            return oauth_error(exc.error, exc.description, exc.status)
-
         # RFC 8707 §2.2 / divergence 60: a refresh may NARROW the audience the
         # grant was originally issued for, never widen it. The old token's
         # `aud` is the authoritative record of that set (`_salvage_old_aud`);
         # when it is unknown (opaque access tokens) the pre-divergence
-        # pass-through is kept. Like the `resource` validation above, this
-        # runs BEFORE `revoke_token` so a rejected request leaves the refresh
-        # token — and its family — usable for the corrected retry.
+        # pass-through is kept. Both the `resource` validation and the subset
+        # check run BEFORE `revoke_token` so a rejected request leaves the
+        # refresh token — and its family — usable for the corrected retry.
+        try:
+            resources = validate_resources_for_client(client, config, form_data.getlist("resource"))
+        except OAuthError as exc:
+            return oauth_error(exc.error, exc.description, exc.status)
+
         old_audience = _salvage_old_aud(old_token)
-        carried_audience: list[str] | None = None
         if old_audience is not None:
-            if resource is not None:
-                if resource not in old_audience:
+            if resources is not None:
+                if not all(r in old_audience for r in resources):
                     return oauth_error(
                         "invalid_target",
                         "resource is not among the audiences originally granted",
                     )
+                issued_audience = resources
             else:
                 # No `resource` on this request: carry the granted audience
                 # forward instead of silently widening back to [client_id].
-                carried_audience = old_audience
+                issued_audience = old_audience
+        else:
+            issued_audience = resources
 
         # Refresh carries the OLD access token's cnf forward; `cnf` (from this
         # request's own header, if any) is deliberately unused — see
@@ -805,8 +813,7 @@ async def token(request: Request) -> ORJSONResponse:
             with_refresh=True,
             token_family=family,
             cnf=refresh_cnf,
-            resource=resource,
-            audience=carried_audience,
+            audience=issued_audience,
         )
 
         # Atomic claim: exactly one concurrent request can transition the
@@ -896,7 +903,7 @@ async def token(request: Request) -> ORJSONResponse:
             return oauth_error("authorization_pending", "authorization request is still pending")
 
         try:
-            resource = validate_resource_for_client(client, config, form.get("resource"))
+            resources = validate_resources_for_client(client, config, form_data.getlist("resource"))
         except OAuthError as exc:
             return oauth_error(exc.error, exc.description, exc.status)
 
@@ -926,7 +933,7 @@ async def token(request: Request) -> ORJSONResponse:
             device.scope,
             with_refresh=True,
             token_family=uuid.uuid4().hex,
-            resource=resource,
+            audience=resources,
         )
         request.app.state.metrics.oauth_token_issued_total.inc()
         emit_event(
@@ -1080,18 +1087,18 @@ async def token(request: Request) -> ORJSONResponse:
         # audience cannot be recovered (opaque token) no `resource` is
         # accepted, since it cannot be checked.
         try:
-            resource = validate_resource_for_client(client, config, form.get("resource"))
+            resources = validate_resources_for_client(client, config, form_data.getlist("resource"))
         except OAuthError as exc:
             return oauth_error(exc.error, exc.description, exc.status)
         subject_audience = _salvage_subject_aud(subject_row, str(subject_token))
-        carried_audience: list[str] | None = None
-        if resource is not None:
-            if subject_audience is None or resource not in subject_audience:
+        if resources is not None:
+            if subject_audience is None or not all(r in subject_audience for r in resources):
                 return oauth_error(
                     "invalid_target", "resource is not among the subject token's audiences"
                 )
-        elif subject_audience is not None:
-            carried_audience = subject_audience
+            issued_audience = resources
+        else:
+            issued_audience = subject_audience
 
         # Impersonation model (Rust parity): issued token carries the
         # SUBJECT token's user_id but the EXCHANGING client's client_id.
@@ -1103,8 +1110,7 @@ async def token(request: Request) -> ORJSONResponse:
             scope,
             with_refresh=False,
             cnf=issue_cnf,
-            resource=resource,
-            audience=carried_audience,
+            audience=issued_audience,
         )
         request.app.state.metrics.oauth_token_issued_total.inc()
         emit_event(
@@ -1171,7 +1177,7 @@ async def token(request: Request) -> ORJSONResponse:
             scope = client.scope
 
         try:
-            resource = validate_resource_for_client(client, config, form.get("resource"))
+            resources = validate_resources_for_client(client, config, form_data.getlist("resource"))
         except OAuthError as exc:
             return oauth_error(exc.error, exc.description, exc.status)
 
@@ -1181,7 +1187,7 @@ async def token(request: Request) -> ORJSONResponse:
             scope,
             with_refresh=False,
             cnf=cnf,
-            resource=resource,
+            audience=resources,
         )
         request.app.state.metrics.oauth_token_issued_total.inc()
         emit_event(
