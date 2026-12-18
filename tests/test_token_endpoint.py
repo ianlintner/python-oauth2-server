@@ -7,6 +7,7 @@ from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 import jwt
+import pytest
 from httpx import ASGITransport, AsyncClient
 
 from oauth2_server.app import create_app
@@ -199,8 +200,39 @@ async def test_basic_auth_secret_mismatched_with_form_rejected(client_app):
         {"grant_type": "client_credentials", "client_secret": "wrong"},
         basic_auth=("client1", "s3cret"),
     )
-    assert resp.status_code == 401
-    assert resp.json()["error"] == "invalid_client"
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {"client_id": "client1", "client_secret": "s3cret"},
+        {"client_secret": ""},
+        {"client_assertion": "assertion"},
+        {"client_assertion": ""},
+        {"client_id": "other", "client_secret": "wrong"},
+    ],
+)
+async def test_basic_auth_rejects_second_auth_method_before_id_check(client_app, credentials):
+    resp = await post_token(
+        client_app,
+        {"grant_type": "client_credentials", **credentials},
+        basic_auth=("client1", "s3cret"),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+    assert "Multiple client authentication methods" in resp.json()["error_description"]
+
+
+async def test_basic_auth_allows_matching_form_client_id_alone(client_app):
+    resp = await post_token(
+        client_app,
+        {"grant_type": "client_credentials", "client_id": "client1"},
+        basic_auth=("client1", "s3cret"),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["access_token"]
 
 
 async def test_non_ascii_basic_auth_secret_rejected_with_401_not_500(client_app):
@@ -220,16 +252,14 @@ async def test_non_ascii_basic_auth_secret_rejected_with_401_not_500(client_app)
 
 
 async def test_non_ascii_form_client_secret_mismatched_with_basic_auth_rejected(client_app):
-    # Same TypeError trap, hit via the "duplicate credentials disagree"
-    # branch: a non-ASCII `client_secret` in the form body compared
-    # against the Basic-auth-decoded secret.
+    # Reject multiple methods before comparing the non-ASCII form secret.
     resp = await post_token(
         client_app,
         {"grant_type": "client_credentials", "client_secret": "wröng-sëcret"},
         basic_auth=("client1", "s3cret"),
     )
-    assert resp.status_code == 401
-    assert resp.json()["error"] == "invalid_client"
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
 
 
 async def _seed_public_client(client_app, client_id: str = "pubclient"):

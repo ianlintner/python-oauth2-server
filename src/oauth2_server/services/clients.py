@@ -417,12 +417,14 @@ class ClientService:
         form_client_secret = request_form.get("client_secret")
         if basic is not None:
             client_id, client_secret = basic
-            # RFC 6749 §2.3: reject duplicate credentials that disagree; allow
-            # matching duplicates.
+            if form_client_secret is not None or request_form.get("client_assertion") is not None:
+                raise OAuthError(
+                    "invalid_request",
+                    "Multiple client authentication methods in one request (RFC 6749 §2.3)",
+                    400,
+                )
             if form_client_id and form_client_id != client_id:
                 raise OAuthError("invalid_request", "client_id mismatch", 400)
-            if form_client_secret and not _secrets_equal(form_client_secret, client_secret):
-                raise OAuthError("invalid_client", "client_secret mismatch")
         else:
             client_id = form_client_id
             client_secret = form_client_secret

@@ -104,12 +104,13 @@ async def test_revoke_cross_client_preserves_token(client_app):
     access_token = await _client_credentials_token(client_app)
 
     revoke_resp = await post_revoke(client_app, access_token, basic_auth=("client2", "s3cret2"))
-    assert revoke_resp.status_code == 200
-    assert revoke_resp.json() == {}
+    assert revoke_resp.status_code == 400
+    assert revoke_resp.json()["error"] == "invalid_request"
 
     introspect_resp = await post_introspect(
         client_app, access_token, basic_auth=("client1", "s3cret")
     )
+    assert introspect_resp.status_code == 200
     assert introspect_resp.json()["active"] is True
 
 

@@ -315,7 +315,11 @@ async def revoke(request: Request) -> ORJSONResponse:
     token_value = form.get("token")
     row, _ = await _lookup_token(storage, token_value) if token_value else (None, False)
 
-    if row is not None and row.client_id == client.client_id:
+    if row is not None:
+        if row.client_id != client.client_id:
+            return oauth_error(
+                "invalid_request", "token does not belong to authenticated client", 400
+            )
         if row.token_family:
             await storage.revoke_token_family(row.token_family)
         else:
