@@ -80,6 +80,50 @@ async def storage(_mongo_container):
         s._client.close()
 
 
+async def test_migration_future_version_alongside_v1(storage):
+    from oauth2_server.storage.migrations import MigrationDowngradeError
+
+    await storage._db["_schema_migrations"].insert_one({"version": 2})
+    with pytest.raises(MigrationDowngradeError):
+        await storage.init()
+
+
+async def test_migration_status_and_concurrent_init(storage):
+    import asyncio
+    import re
+
+    ledger = storage._db["_schema_migrations"]
+    await ledger.drop()
+    assert (await storage.migration_status())["current_version"] == 0
+    assert ledger.name not in await storage._db.list_collection_names()
+    await asyncio.gather(storage.init(), storage.init())
+    assert (await storage.migration_status())["current_version"] == 1
+    assert (await ledger.index_information())["version_1"]["unique"]
+    [doc] = await ledger.find().to_list(length=2)
+    assert type(doc["version"]) is int and doc["version"] == 1
+    assert doc["name"] == "0001_v1_indexes"
+    assert re.fullmatch("[a-f0-9]{64}", doc["checksum"])
+    assert datetime.fromisoformat(doc["applied_at"]).utcoffset() == timedelta(0)
+    await storage.init()
+    assert await ledger.find_one() == doc
+
+
+@pytest.mark.parametrize(
+    "changes, error",
+    [({"checksum": "bad"}, "MigrationChecksumError"), ({"version": 2}, "MigrationDowngradeError")],
+)
+async def test_migration_refusal_before_writes(storage, changes, error):
+    from oauth2_server.storage import migrations
+
+    ledger = storage._db["_schema_migrations"]
+    assert (await ledger.update_one({}, {"$set": changes})).modified_count == 1
+    await storage.clients.drop()
+    for operation in (storage.migration_status, storage.init):
+        with pytest.raises(getattr(migrations, error)):
+            await operation()
+    assert "clients" not in await storage._db.list_collection_names()
+
+
 # --- helpers (mirrors tests/test_storage.py) ---
 
 

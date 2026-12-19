@@ -12,7 +12,6 @@ it a hard requirement for every install.
 from __future__ import annotations
 
 from oauth2_server.config import Config
-from oauth2_server.storage import MIGRATIONS_DIR
 from oauth2_server.storage.base import Storage
 from oauth2_server.storage.sql import SqlStorage
 
@@ -31,4 +30,4 @@ def create_storage(config: Config) -> Storage:
             ) from e
         return MongoStorage(config.database_url)
 
-    return SqlStorage(config.database_url, MIGRATIONS_DIR, pool_size=config.max_connections)
+    return SqlStorage(config.database_url, pool_size=config.max_connections)

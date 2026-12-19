@@ -72,6 +72,18 @@ jobs:
   # `RUN_TESTCONTAINERS=1 uv run pytest ...` invocation either way).
   db-tests:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17@sha256:6525076e7f52379c00944325cbe0c01d649cc01a505e24d9873b2a5199cadb30
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,6 +93,10 @@ jobs:
           python-version: "3.12"
       - name: Sync dependencies (incl. mongo extra)
         run: uv sync --locked --all-extras
+      - name: PostgreSQL migrations and storage
+        env:
+          OAUTH2_TEST_POSTGRES_URL: postgresql+asyncpg://postgres:ci-only@127.0.0.1:5432/postgres
+        run: uv run pytest tests/test_postgres_storage.py -q
       - name: MongoStorage contract + e2e + compliance pin (testcontainers)
         env:
           RUN_TESTCONTAINERS: "1"
@@ -240,9 +256,26 @@ jobs:
           path: conformance-*.json
           if-no-files-found: ignore
 
+  container-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Build distributions
+        run: uv build
+      - name: Build local image
+        run: docker build -t py-oauth2-rrel-smoke:local .
+      - name: Boot the isolated wheel and production container
+        run: python3 scripts/container_smoke.py py-oauth2-rrel-smoke:local dist/*.whl
+
   publish-image:
     name: Publish GHCR image
-    needs: [gate, db-tests]
+    needs: [gate, db-tests, conformance, container-smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

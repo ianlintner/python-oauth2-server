@@ -32,9 +32,11 @@ this driver stack.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from urllib.parse import urlsplit
 
 import motor.motor_asyncio
@@ -62,6 +64,7 @@ from oauth2_server.models import (
     TrustedIssuer,
     User,
 )
+from oauth2_server.storage import migrations
 from oauth2_server.storage.paging import ListQuery, whitelist_col
 
 logger = logging.getLogger(__name__)
@@ -89,6 +92,29 @@ _TIMESTAMP_HEAL_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("authorization_codes", "code", ("created_at", "expires_at")),
     ("device_authorizations", "device_code", ("created_at", "expires_at")),
 )
+
+
+# Immutable V1 manifest: collection, ordered keys, uniqueness.
+_INDEXES = (
+    ("clients", [("client_id", 1)], True),
+    ("clients", [("created_at", -1)], False),
+    ("users", [("username", 1)], True),
+    ("users", [("email", 1)], False),
+    ("users", [("created_at", -1)], False),
+    ("tokens", [("access_token", 1)], True),
+    # Cosmos drops sparse on unique indexes; multiple tokens may omit refresh_token.
+    ("tokens", [("refresh_token", 1)], False),
+    ("tokens", [("created_at", -1)], False),
+    ("authorization_codes", [("code", 1)], True),
+    ("device_authorizations", [("device_code", 1)], True),
+    ("device_authorizations", [("user_code", 1)], True),
+    ("device_authorizations", [("client_id", 1)], False),
+    ("denylist", [("kind", 1), ("value", 1)], True),
+    ("trusted_issuers", [("issuer", 1)], True),
+    ("grants", [("user_id", 1), ("client_id", 1)], True),
+)
+_V1_NAME = "0001_v1_indexes"
+_V1_CHECKSUM = sha256(json.dumps([_V1_NAME, _INDEXES, _TIMESTAMP_HEAL_SPECS]).encode()).hexdigest()
 
 
 def _db_name_from_url(url: str) -> str:
@@ -168,26 +194,8 @@ class MongoStorage:
         self.audit_log = self._db["audit_log"]
 
     async def _ensure_indexes(self) -> None:
-        await self.clients.create_index("client_id", unique=True)
-        await self.clients.create_index([("created_at", -1)])
-        await self.users.create_index("username", unique=True)
-        await self.users.create_index("email")
-        await self.users.create_index([("created_at", -1)])
-        await self.tokens.create_index("access_token", unique=True)
-        # NON-unique on purpose: Azure Cosmos DB for MongoDB silently drops
-        # the sparse flag on sparse+unique indexes, which would collide on
-        # multiple tokens that omit refresh_token entirely. Uniqueness for
-        # refresh tokens that *are* set is an application-level invariant
-        # instead (the value is a high-entropy random token).
-        await self.tokens.create_index("refresh_token")
-        await self.tokens.create_index([("created_at", -1)])
-        await self.authorization_codes.create_index("code", unique=True)
-        await self.device_authorizations.create_index("device_code", unique=True)
-        await self.device_authorizations.create_index("user_code", unique=True)
-        await self.device_authorizations.create_index("client_id")
-        await self.denylist.create_index([("kind", 1), ("value", 1)], unique=True)
-        await self.trusted_issuers.create_index("issuer", unique=True)
-        await self.grants.create_index([("user_id", 1), ("client_id", 1)], unique=True)
+        for collection, keys, unique in _INDEXES:
+            await self._db[collection].create_index(keys, **({"unique": True} if unique else {}))
 
     async def _normalize_legacy_timestamps(self) -> None:
         """Idempotent: rewrites any BSON-Date-typed datetime field back to
@@ -214,7 +222,7 @@ class MongoStorage:
                             "normalized legacy BSON Date timestamps",
                             extra={"collection": coll_name, "field": field, "count": healed},
                         )
-                except Exception:
+                except NotImplementedError:
                     logger.debug(
                         "skipping legacy timestamp normalization for %s.%s "
                         "(backend doesn't support $type queries)",
@@ -223,10 +231,39 @@ class MongoStorage:
                         exc_info=True,
                     )
 
+    async def migration_status(self) -> dict:
+        rows = await self._db["_schema_migrations"].find().to_list(length=2)
+        versions = [row.get("version") for row in rows]
+        if any(isinstance(v, int) and v > 1 for v in versions):
+            raise migrations.MigrationDowngradeError("MongoDB schema is newer than V1")
+        if rows:
+            row = rows[0]
+            if versions != [1] or type(versions[0]) is not int:
+                raise migrations.MigrationGapError("invalid MongoDB migration history")
+            if row.get("checksum") != _V1_CHECKSUM or row.get("name") != _V1_NAME:
+                raise migrations.MigrationChecksumError("MongoDB V1 checksum or name mismatch")
+        return {"current_version": len(rows), "latest_version": 1}
+
     async def init(self) -> None:
         await self._db.command({"ping": 1})
+        status = await self.migration_status()
+        ledger = self._db["_schema_migrations"]
+        await ledger.create_index([("version", 1)], unique=True)
         await self._ensure_indexes()
         await self._normalize_legacy_timestamps()
+        if not status["current_version"]:
+            doc = {
+                "version": 1,
+                "name": _V1_NAME,
+                "checksum": _V1_CHECKSUM,
+                "applied_at": _now_iso(),
+            }
+            try:
+                await ledger.insert_one(doc)
+            except DuplicateKeyError:
+                # Another initializer won the race. Only accept an identical migration.
+                if not (await self.migration_status())["current_version"]:
+                    raise
 
     async def healthcheck(self) -> None:
         await self._db.command({"ping": 1})

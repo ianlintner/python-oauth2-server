@@ -4,7 +4,6 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from pathlib import Path
 
 import jwt
 from cryptography.hazmat.primitives import serialization
@@ -13,13 +12,12 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from oauth2_server import security
 from oauth2_server.models import Client, User
 from oauth2_server.services.client_secrets import protect_client_secret
+from oauth2_server.storage import MIGRATIONS_DIR as MIGRATIONS
 from oauth2_server.storage.sql import SqlStorage
 
 # The `jwt_secret` every test app is built with (`tests.conftest`); it is also
 # the master the storage derives its client-secret sealing key from.
 TEST_JWT_SECRET = "unit-test-secret-not-for-production-0123456789abcdef"
-
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations" / "sql"
 
 # The `issuer` every test app is built with (`tests.conftest.build_client_app`)
 # plus `/oauth/token` — RFC 7523 §3 assertions are audienced at the TOKEN
