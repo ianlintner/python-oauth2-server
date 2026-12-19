@@ -161,9 +161,10 @@ async def _ledger(conn: AsyncConnection, files, *, write: bool = False) -> dict:
         columns.update(_COLUMNS)
     if not columns:
         return {}
-    checksum = "checksum" if "checksum" in columns else "NULL"
     rows = await conn.exec_driver_sql(
-        f"SELECT version, {checksum} FROM py_schema_version ORDER BY version"
+        "SELECT version, checksum FROM py_schema_version ORDER BY version"
+        if "checksum" in columns
+        else "SELECT version, NULL FROM py_schema_version ORDER BY version"
     )
     applied = {v: digest for v, digest in rows}
     if max(applied, default=0) > len(files):

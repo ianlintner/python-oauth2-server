@@ -9,8 +9,9 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import zipfile
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
 
 
@@ -22,9 +23,11 @@ def probe(port, alive):
             if not alive():
                 raise RuntimeError(f"server exited before {path}")
             try:
-                with urllib.request.urlopen(url, timeout=3) as response:
-                    if response.status != 200 or response.url != url:
-                        raise RuntimeError(f"unexpected response for {url}: {response.status}")
+                with closing(HTTPConnection("127.0.0.1", int(port), timeout=3)) as conn:
+                    conn.request("GET", path)
+                    with conn.getresponse() as response:
+                        if response.status != 200:
+                            raise RuntimeError(f"unexpected status for {url}: {response.status}")
                 print(f"{url}: 200")
                 break
             except OSError:
