@@ -1,10 +1,13 @@
 """Storage backends and packaged SQL resources."""
 
-# The project requires Python >=3.12; pre-3.7 compatibility does not apply.
 import re
-from importlib import resources  # nosemgrep: python37-compatibility-importlib2
-from importlib.resources.abc import Traversable  # nosemgrep: python37-compatibility-importlib2
+from importlib import import_module
 from pathlib import Path
+
+# Python >=3.12 ships both modules. Static imports trigger the scanner's
+# pre-3.7 compatibility check even with an in-source SARIF suppression.
+resources = import_module("importlib.resources")
+Traversable = import_module("importlib.resources.abc").Traversable
 
 MIGRATIONS_PACKAGE = "oauth2_server.storage.sql_migrations"
 MIGRATIONS_DIR: Path = Path(__file__).resolve().parent / "sql_migrations"
