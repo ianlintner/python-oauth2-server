@@ -30,6 +30,7 @@ from oauth2_server.storage.base import Storage
 logger = logging.getLogger(__name__)
 
 _UNKNOWN_OR_DISABLED_CLIENT_MESSAGE = "unknown or disabled client"
+_MULTIPLE_AUTH_METHODS = "Multiple client authentication methods in one request (RFC 6749 §2.3)"
 
 # RFC 7523 §3 auth methods, dispatched on the client's REGISTERED
 # `token_endpoint_auth_method` — never on what the request happens to
@@ -415,14 +416,20 @@ class ClientService:
         basic = _parse_basic_auth(authorization_header)
         form_client_id = request_form.get("client_id")
         form_client_secret = request_form.get("client_secret")
+        # Count credentials before dispatch so no method can silently ignore
+        # another. Either assertion field signals JWT auth, even when empty.
+        has_assertion = (
+            request_form.get("client_assertion") is not None
+            or request_form.get("client_assertion_type") is not None
+        )
+        method_count = sum((basic is not None, form_client_secret is not None, has_assertion))
+        if method_count > 1:
+            raise OAuthError("invalid_request", _MULTIPLE_AUTH_METHODS, 400)
+
         if basic is not None:
             client_id, client_secret = basic
-            # RFC 6749 §2.3: reject duplicate credentials that disagree; allow
-            # matching duplicates.
             if form_client_id and form_client_id != client_id:
                 raise OAuthError("invalid_request", "client_id mismatch", 400)
-            if form_client_secret and not _secrets_equal(form_client_secret, client_secret):
-                raise OAuthError("invalid_client", "client_secret mismatch")
         else:
             client_id = form_client_id
             client_secret = form_client_secret
@@ -457,8 +464,14 @@ class ClientService:
             raise OAuthError("invalid_client", _UNKNOWN_OR_DISABLED_CLIENT_MESSAGE)
 
         if client.is_public():
-            if client_secret:
+            # Basic with an empty password alone carries just the public ID
+            # (used by RFC 9701 introspection). Mixed methods failed above.
+            if has_assertion or form_client_secret is not None or client_secret:
                 self._emit_client_validated(client.client_id, success=False)
+                if has_assertion:
+                    raise OAuthError(
+                        "invalid_client", "public client must not present an assertion"
+                    )
                 raise OAuthError("invalid_client", "public client must not present a secret")
             self._emit_client_validated(client.client_id, success=True)
             return client
@@ -471,6 +484,13 @@ class ClientService:
         # comparison below and returning unconditionally, so a presented
         # `client_secret` can never stand in for the certificate.
         thumbprint, subject_dn = self._mtls or (None, None)
+        # A certificate used only for token binding is not a second auth method.
+        if (
+            client.token_endpoint_auth_method in (TLS_CLIENT_AUTH, SELF_SIGNED_TLS_CLIENT_AUTH)
+            and thumbprint is not None
+            and method_count
+        ):
+            raise OAuthError("invalid_request", _MULTIPLE_AUTH_METHODS, 400)
         if client.token_endpoint_auth_method == TLS_CLIENT_AUTH:
             _authenticate_tls_client_auth(client, thumbprint, subject_dn)
             return client

@@ -325,6 +325,16 @@ async def authorize(request: Request):
             config.issuer,
         )
 
+    if request_jwt is None and not response_type:
+        return _deliver_error(
+            response_mode,
+            redirect_uri,
+            "invalid_request",
+            "response_type is required",
+            state,
+            config.issuer,
+        )
+
     if request_jwt is None and response_type not in _SUPPORTED_RESPONSE_TYPES:
         return _deliver_error(
             response_mode,

@@ -12,49 +12,28 @@
 # `mtls` and its HTTPS base URL appear only with the optional loopback
 # listener configured. `restart` and `multi-instance` remain unimplemented.
 #
-# Every profile listed under `profiles` MUST pass in the `conformance` CI job.
+# CI gates stable scenarios in all eight required profiles, including
+# resource and hardening. Draft scenarios are not claimed.
+#
+# core and token-lifecycle: missing response_type, multiple client authentication
+# methods and cross-client revocation return invalid_request. A rejected
+# revocation leaves the other client's token active.
 #
 # extended-grants: stable coverage includes seven device scenarios and PAR
-# request-uri-single-use. Draft scenarios are not claimed.
+# request-uri-single-use.
 #
 # sender-constrained: stable scenarios include RFC 8705 certificate binding,
 # resource certificate matching and tls_client_auth subject DN checks. Only
 # this profile uses the generated mTLS runner configuration.
 #
-# Deviations: none. The six token-lifecycle scenarios and the device access-denied
-# scenario the contract records as `reference-deviation` (RFC wins over the Rust
-# reference) are RFC-correct in this port, so there is nothing to declare. Two
-# owner-gated requirements remain deferred in the contract for all ports and are
-# known gaps, not deviations: RFC7662-4-expiry-checked and
-# RFC9700-2.2.2-public-refresh-rotated-or-bound.
+# operations: conformance/sut-config.operations.yaml supplies the metrics
+# family names and the runner-owned mock IdP origin.
 #
-# core (contract PR #21): the six scenarios promoted from reference-deviation to
-# stable — error-redirect-iss, response-type-unsupported, PKCE
-# plain-method-rejected/missing-challenge/method-without-challenge and
-# basic-auth-success — all pass against this port, so nothing to declare. The two
-# scenarios the contract still records as reference-deviation
-# (response-type-missing — this port answers unsupported_response_type instead of
-# invalid_request on the redirect — and dual-auth-rejected — this port accepts
-# credentials from both the Basic header and the body) are held back by the
-# contract itself, not by this manifest: a failing non-stable scenario is
-# reported as `deferred` by the runner and never gates here.
-#
-# operations (C-06, contract c10e6d1): the 15 `stable` scenarios are claimed and
-# pass (runtime health/readiness/metrics/events + social-login security). The 12
-# `draft` scenarios are deferred by the runner, not deviations: 9 persistence
-# scenarios need a shared durable store / restart / multi-instance (out of
-# cut, see epic R-06). `ready-503-when-storage-unhealthy` now passes via the
-# `storage-fault` SUT capability (R-06 ticket 2, POST
-# /conformance/storage-fault); `callback-success-with-mock-idp` passes via
-# `provider-base-url-configurable` (R-06 ticket 3, per-provider endpoint overrides
-# pointed at the runner-owned mock IdP in CI); only `post-login-redirect-validated`
-# needs a contract owner decision. The metrics scenarios read family names from
-# conformance/sut-config.operations.yaml (--sut-config in the CI loop). The
-# `docs/PHASE2-BACKLOG.md` "Accepted divergences" are deliberate Rust-vs-Python
-# differences; none is asserted by a claimed stable scenario at c10e6d1, so no
-# deviation is declared for them (see the PR body for the reconciliation).
+# No declared deviations. The runner defers the reference-deviation scenario
+# hardening.key-strength.prefer-ec-eddsa pending EC/EdDSA support. The report
+# gate checks failures, not deferred outcomes.
 implementation: python-oauth2-server
 contract: bfb458548d51f820c877aaad6e572628476a9503
-profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations]
+profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations, resource, hardening]
 endpoint: http://localhost:8080
 deviations: []

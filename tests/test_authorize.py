@@ -135,6 +135,27 @@ async def test_plain_pkce_method_rejected(app_with_session):
     assert q["error"] == ["invalid_request"]
 
 
+async def test_missing_or_empty_response_type_redirects_with_invalid_request(app_with_session):
+    for extra in ({}, {"response_type": ""}):
+        resp = await app_with_session.get(
+            "/oauth/authorize",
+            params={
+                "client_id": "client1",
+                "redirect_uri": "https://a.example/cb",
+                "state": "xyz",
+                **extra,
+            },
+        )
+        assert resp.status_code == 302
+        location = urlparse(resp.headers["location"])
+        assert location._replace(query="").geturl() == "https://a.example/cb"
+        q = parse_qs(location.query)
+        assert q["error"] == ["invalid_request"]
+        assert q["error_description"] == ["response_type is required"]
+        assert q["state"] == ["xyz"]
+        assert q["iss"] == ["https://auth.example.com"]
+
+
 async def test_implicit_response_type_rejected(app_with_session):
     await login_session(app_with_session)
     resp = await app_with_session.get(

@@ -1,20 +1,25 @@
 import asyncio
 import base64
 import hashlib
+import json
 import secrets
 import uuid
 from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 import jwt
+import pytest
 from httpx import ASGITransport, AsyncClient
 
 from oauth2_server.app import create_app
 from oauth2_server.config import Config
+from oauth2_server.services.client_assertion import JWT_BEARER_ASSERTION_TYPE
 from oauth2_server.storage.sql import SqlStorage
 from tests.helpers import (
     MIGRATIONS,
+    generate_rsa_keypair,
     login_session,
+    make_client_assertion,
     post_token,
     reseed_client,
     seed_client,
@@ -199,8 +204,97 @@ async def test_basic_auth_secret_mismatched_with_form_rejected(client_app):
         {"grant_type": "client_credentials", "client_secret": "wrong"},
         basic_auth=("client1", "s3cret"),
     )
-    assert resp.status_code == 401
-    assert resp.json()["error"] == "invalid_client"
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {"client_id": "client1", "client_secret": "s3cret"},
+        {"client_secret": ""},
+        {"client_assertion": "assertion"},
+        {"client_assertion": ""},
+        {"client_assertion_type": JWT_BEARER_ASSERTION_TYPE},
+        {"client_id": "other", "client_secret": "wrong"},
+    ],
+)
+async def test_basic_auth_rejects_second_auth_method_before_id_check(client_app, credentials):
+    resp = await post_token(
+        client_app,
+        {"grant_type": "client_credentials", **credentials},
+        basic_auth=("client1", "s3cret"),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+    assert "Multiple client authentication methods" in resp.json()["error_description"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "params"),
+    [
+        ("token", {"grant_type": "client_credentials"}),
+        ("introspect", {"token": "unknown"}),
+        ("revoke", {"token": "unknown"}),
+        ("par", {"response_type": "code"}),
+        ("device_authorization", {}),
+    ],
+)
+async def test_form_secret_and_client_assertion_rejected(client_app, endpoint, params):
+    resp = await client_app.post(
+        f"/oauth/{endpoint}",
+        data={
+            **params,
+            "client_id": "client1",
+            "client_secret": "s3cret",
+            "client_assertion_type": JWT_BEARER_ASSERTION_TYPE,
+            "client_assertion": "assertion",
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+    assert "Multiple client authentication methods" in resp.json()["error_description"]
+
+
+@pytest.mark.parametrize("field", ["client_assertion", "client_assertion_type"])
+async def test_form_secret_rejects_even_empty_assertion_fields(client_app, field):
+    resp = await post_token(
+        client_app,
+        {
+            "grant_type": "client_credentials",
+            "client_id": "client1",
+            "client_secret": "s3cret",
+            field: "",
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+
+
+async def test_jwt_client_rejects_form_secret_without_consuming_assertion(client_app):
+    key = secrets.token_urlsafe(32)
+    await reseed_client(
+        client_app, token_endpoint_auth_method="client_secret_jwt", client_secret=key
+    )
+    form = {
+        "grant_type": "client_credentials",
+        "client_assertion_type": JWT_BEARER_ASSERTION_TYPE,
+        "client_assertion": make_client_assertion("client1", key, "HS256"),
+    }
+    resp = await post_token(client_app, {**form, "client_secret": ""})
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
+    assert (await post_token(client_app, form)).status_code == 200
+
+
+async def test_basic_auth_allows_matching_form_client_id_alone(client_app):
+    resp = await post_token(
+        client_app,
+        {"grant_type": "client_credentials", "client_id": "client1"},
+        basic_auth=("client1", "s3cret"),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["access_token"]
 
 
 async def test_non_ascii_basic_auth_secret_rejected_with_401_not_500(client_app):
@@ -220,16 +314,14 @@ async def test_non_ascii_basic_auth_secret_rejected_with_401_not_500(client_app)
 
 
 async def test_non_ascii_form_client_secret_mismatched_with_basic_auth_rejected(client_app):
-    # Same TypeError trap, hit via the "duplicate credentials disagree"
-    # branch: a non-ASCII `client_secret` in the form body compared
-    # against the Basic-auth-decoded secret.
+    # Reject multiple methods before comparing the non-ASCII form secret.
     resp = await post_token(
         client_app,
         {"grant_type": "client_credentials", "client_secret": "wröng-sëcret"},
         basic_auth=("client1", "s3cret"),
     )
-    assert resp.status_code == 401
-    assert resp.json()["error"] == "invalid_client"
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_request"
 
 
 async def _seed_public_client(client_app, client_id: str = "pubclient"):
@@ -254,17 +346,53 @@ async def test_public_client_exchanges_code_without_secret(client_app):
     assert body["refresh_token"]
 
 
-async def test_public_client_must_not_present_secret(client_app):
+@pytest.mark.parametrize(
+    ("basic_secret", "form"),
+    [
+        (None, {"client_secret": "unexpected"}),
+        (None, {"client_secret": ""}),
+        ("unexpected", {}),
+        (None, {"client_assertion": "assertion"}),
+        (None, {"client_assertion_type": JWT_BEARER_ASSERTION_TYPE}),
+    ],
+)
+async def test_public_client_must_not_present_credentials(client_app, basic_secret, form):
     await _seed_public_client(client_app)
     resp, _code = await run_code_flow(
         client_app,
         client_id="pubclient",
-        client_secret=None,
+        client_secret=basic_secret,
         scope="openid email",
-        extra_form={"client_secret": "unexpected"},
+        extra_form=form,
     )
     assert resp.status_code == 401
     assert resp.json()["error"] == "invalid_client"
+
+
+@pytest.mark.parametrize("method", ["tls_client_auth", "self_signed_tls_client_auth"])
+async def test_mtls_client_rejects_extra_auth_methods(client_app, method):
+    client_app.app.state.config.trust_proxy_headers = True
+    headers = {"X-Client-Cert-Thumbprint": "abc123", "X-SSL-Client-S-DN": "CN=client1"}
+    if method == "tls_client_auth":
+        registration = {"tls_client_certificate_subject_dn": "CN=client1"}
+    else:
+        _, jwks = generate_rsa_keypair()
+        jwks["keys"][0]["x5t#S256"] = "abc123"
+        registration = {"jwks": json.dumps(jwks)}
+    await reseed_client(
+        client_app, token_endpoint_auth_method=method, client_secret="", **registration
+    )
+    form = {"grant_type": "client_credentials", "client_id": "client1"}
+    assert (await post_token(client_app, form, headers=headers)).status_code == 200
+    for basic, extra in (
+        (("client1", ""), {}),
+        (None, {"client_secret": ""}),
+        (None, {"client_assertion": "assertion"}),
+        (None, {"client_assertion_type": JWT_BEARER_ASSERTION_TYPE}),
+    ):
+        resp = await post_token(client_app, {**form, **extra}, basic_auth=basic, headers=headers)
+        assert resp.status_code == 400
+        assert resp.json()["error"] == "invalid_request"
 
 
 async def test_used_code_replay_revokes_family(client_app):

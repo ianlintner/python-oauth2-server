@@ -150,6 +150,8 @@ def test_the_checked_in_manifest_is_valid():
         "extended-grants",
         "sender-constrained",
         "operations",
+        "resource",
+        "hardening",
     ]
     assert manifest["contract"] == "bfb458548d51f820c877aaad6e572628476a9503"
     assert manifest["deviations"] == []
