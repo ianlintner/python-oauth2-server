@@ -1,16 +1,14 @@
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 
 from oauth2_server.config import Config
 from oauth2_server.models import AuthorizationCode, Client, DeviceAuthorization, Token, User
+from oauth2_server.storage import MIGRATIONS_DIR as MIGRATIONS
 from oauth2_server.storage.sql import SqlStorage
 from tests.helpers import make_storage
-
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations" / "sql"
 
 
 @pytest.fixture

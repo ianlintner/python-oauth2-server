@@ -8,7 +8,6 @@ import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 from sqlalchemy import text
@@ -405,9 +404,9 @@ def _pre_v13_db(path):
 
     from sqlalchemy.ext.asyncio import create_async_engine
 
+    from oauth2_server.storage import MIGRATIONS_DIR as src
     from oauth2_server.storage.migrations import run_migrations
 
-    src = Path(__file__).resolve().parents[1] / "migrations" / "sql"
     old = path.parent / "v12-migrations"
     old.mkdir(exist_ok=True)
     for f in src.glob("V*.sql"):

@@ -153,7 +153,7 @@ class SqlStorage:
     def __init__(
         self,
         database_url: str,
-        migrations_dir: Path,
+        migrations_dir: Path | None = None,
         *,
         pool_size: int | None = None,
     ):
