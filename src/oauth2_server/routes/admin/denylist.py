@@ -18,7 +18,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.models import DenylistEntry
 from oauth2_server.routes.admin._util import _json_body
@@ -33,10 +33,8 @@ router = APIRouter()
 _VALID_KINDS = ("ip", "user_id", "username", "email", "client_id")
 
 
-def _invalid_request(message: str) -> ORJSONResponse:
-    return ORJSONResponse(
-        {"error": "invalid_request", "error_description": message}, status_code=400
-    )
+def _invalid_request(message: str) -> JSONResponse:
+    return JSONResponse({"error": "invalid_request", "error_description": message}, status_code=400)
 
 
 def _denylist_response(entry: DenylistEntry) -> dict:
@@ -79,18 +77,18 @@ async def list_denylist(
     offset: int = 0,
     sort_by: str | None = None,
     sort_dir: str = "desc",
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     q = ListQuery(limit=limit, offset=offset, sort_by=sort_by, sort_dir=sort_dir)
     items, total = await storage.list_denylist(q)
     body = page_envelope(
         [_denylist_response(e) for e in items], total, q.effective_limit(), q.offset
     )
-    return ORJSONResponse(body)
+    return JSONResponse(body)
 
 
 @router.post("/denylist", status_code=201)
-async def add_denylist(request: Request, actor: AdminActor = AdminDep) -> ORJSONResponse:
+async def add_denylist(request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
@@ -139,13 +137,13 @@ async def add_denylist(request: Request, actor: AdminActor = AdminDep) -> ORJSON
         ),
     )
 
-    return ORJSONResponse(_denylist_response(entry), status_code=201)
+    return JSONResponse(_denylist_response(entry), status_code=201)
 
 
 @router.delete("/denylist/{entry_id}")
 async def remove_denylist(
     entry_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
 
@@ -159,4 +157,4 @@ async def remove_denylist(
         build_audit(request, actor, "denylist.remove", "denylist", entry_id, {}),
     )
 
-    return ORJSONResponse({"message": "Denylist entry removed"})
+    return JSONResponse({"message": "Denylist entry removed"})

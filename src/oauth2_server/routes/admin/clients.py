@@ -25,7 +25,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 
 from oauth2_server.errors import OAuthError
@@ -91,12 +91,12 @@ class ClientUpdateBody(BaseModel):
     resources: list[StrictStr] | None = None
 
 
-def _client_not_found() -> ORJSONResponse:
-    return ORJSONResponse({"error": "client not found"}, status_code=404)
+def _client_not_found() -> JSONResponse:
+    return JSONResponse({"error": "client not found"}, status_code=404)
 
 
-def _bad_request(description: str) -> ORJSONResponse:
-    return ORJSONResponse(
+def _bad_request(description: str) -> JSONResponse:
+    return JSONResponse(
         {"error": "invalid_request", "error_description": description}, status_code=400
     )
 
@@ -104,7 +104,7 @@ def _bad_request(description: str) -> ORJSONResponse:
 _MIN_CLIENT_SECRET_LENGTH = 16
 
 
-def _validate_client_secret(secret: str) -> ORJSONResponse | None:
+def _validate_client_secret(secret: str) -> JSONResponse | None:
     """Reject a caller-supplied client secret that is too short or too simple.
 
     Requires at least `_MIN_CLIENT_SECRET_LENGTH` characters drawn from at
@@ -134,7 +134,7 @@ def _validate_redirect_uris(
     frontchannel_logout_uri: str | None = None,
     post_logout_redirect_uris: object = None,
     resources: object = None,
-) -> ORJSONResponse | None:
+) -> JSONResponse | None:
     """Divergence 58: the admin API validates client URIs the way RFC 7591
     dynamic registration does.
 
@@ -187,9 +187,7 @@ def _validate_redirect_uris(
     return None
 
 
-def _validate_key_material(
-    auth_method: str, jwks_json: str, jwks_uri: str
-) -> ORJSONResponse | None:
+def _validate_key_material(auth_method: str, jwks_json: str, jwks_uri: str) -> JSONResponse | None:
     """The three client-metadata rules `routes/register.py` applies to
     RFC 7591 registrations, enforced identically here.
 
@@ -288,30 +286,30 @@ async def list_clients(
     sort_by: str | None = None,
     sort_dir: str = "desc",
     search: str | None = None,
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     q = ListQuery(limit=limit, offset=offset, sort_by=sort_by, sort_dir=sort_dir, search=search)
     items, total = await storage.list_clients_page(q)
     body = page_envelope([_client_info(c) for c in items], total, q.effective_limit(), q.offset)
-    return ORJSONResponse(body)
+    return JSONResponse(body)
 
 
 @router.post("/clients", status_code=201)
-async def create_client(request: Request, actor: AdminActor = AdminDep) -> ORJSONResponse:
+async def create_client(request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
 
     name = str(body.get("name") or "").strip()
     if not name:
-        return ORJSONResponse(
+        return JSONResponse(
             {"error": "invalid_request", "error_description": "name is required"},
             status_code=400,
         )
 
     requested_client_id = body.get("client_id")
     if requested_client_id and await storage.get_client(str(requested_client_id)) is not None:
-        return ORJSONResponse(
+        return JSONResponse(
             {"error": "already_exists", "error_description": "client_id already registered"},
             status_code=409,
         )
@@ -409,7 +407,7 @@ async def create_client(request: Request, actor: AdminActor = AdminDep) -> ORJSO
         ),
     )
 
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "id": client.id,
             "client_id": client.client_id,
@@ -430,18 +428,18 @@ async def create_client(request: Request, actor: AdminActor = AdminDep) -> ORJSO
 
 
 @router.get("/clients/{client_id}")
-async def get_client(client_id: str, request: Request) -> ORJSONResponse:
+async def get_client(client_id: str, request: Request) -> JSONResponse:
     storage = request.app.state.storage
     client = await _resolve_client(storage, client_id)
     if client is None:
         return _client_not_found()
-    return ORJSONResponse(_client_detail(client))
+    return JSONResponse(_client_detail(client))
 
 
 @router.put("/clients/{client_id}")
 async def update_client(
     client_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     client = await _resolve_client(storage, client_id)
@@ -541,7 +539,7 @@ async def update_client(
         ),
     )
 
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "id": updated.id,
             "client_id": updated.client_id,
@@ -555,7 +553,7 @@ async def update_client(
 @router.delete("/clients/{client_id}")
 async def delete_client(
     client_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     client = await _resolve_client(storage, client_id)
@@ -583,13 +581,13 @@ async def delete_client(
         ),
     )
 
-    return ORJSONResponse({"message": "Client deleted"})
+    return JSONResponse({"message": "Client deleted"})
 
 
 @router.post("/clients/{client_id}/enabled")
 async def set_client_enabled(
     client_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     client = await _resolve_client(storage, client_id)
@@ -598,7 +596,7 @@ async def set_client_enabled(
 
     body = await _json_body(request)
     if not isinstance(body.get("enabled"), bool):
-        return ORJSONResponse(
+        return JSONResponse(
             {"error": "invalid_request", "error_description": "enabled must be a boolean"},
             status_code=400,
         )
@@ -622,13 +620,13 @@ async def set_client_enabled(
         ),
     )
 
-    return ORJSONResponse({"enabled": enabled})
+    return JSONResponse({"enabled": enabled})
 
 
 @router.post("/clients/{client_id}/regenerate-secret")
 async def regenerate_client_secret(
     client_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     client = await _resolve_client(storage, client_id)
@@ -636,7 +634,7 @@ async def regenerate_client_secret(
         return _client_not_found()
 
     if client.is_public():
-        return ORJSONResponse(
+        return JSONResponse(
             {"error": "invalid_request", "error_description": "public clients have no secret"},
             status_code=400,
         )
@@ -653,4 +651,4 @@ async def regenerate_client_secret(
         build_audit(request, actor, "client.regenerate_secret", "client", client.id, {}),
     )
 
-    return ORJSONResponse({"client_id": client.client_id, "client_secret": new_secret})
+    return JSONResponse({"client_id": client.client_id, "client_secret": new_secret})

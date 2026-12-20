@@ -24,7 +24,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 router = APIRouter()
 
@@ -41,7 +41,7 @@ _CAPABILITIES = {
 
 
 @router.get("/dashboard")
-async def dashboard(request: Request) -> ORJSONResponse:
+async def dashboard(request: Request) -> JSONResponse:
     storage = request.app.state.storage
     now = datetime.now(UTC)
 
@@ -59,7 +59,7 @@ async def dashboard(request: Request) -> ORJSONResponse:
         1 for d in devices if not d.approved and not d.denied and d.expires_at > now
     )
 
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "total_clients": len(clients),
             "public_clients": public_clients,
@@ -76,5 +76,5 @@ async def dashboard(request: Request) -> ORJSONResponse:
 
 
 @router.get("/capabilities")
-async def capabilities() -> ORJSONResponse:
-    return ORJSONResponse(dict(_CAPABILITIES))
+async def capabilities() -> JSONResponse:
+    return JSONResponse(dict(_CAPABILITIES))

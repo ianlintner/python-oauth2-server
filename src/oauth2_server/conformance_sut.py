@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server import clock
 
@@ -39,8 +39,8 @@ CAPABILITIES = [
 router = APIRouter(prefix="/conformance", tags=["conformance"])
 
 
-def _bad_request(description: str) -> ORJSONResponse:
-    return ORJSONResponse({"error": "invalid_request", "error_description": description}, 400)
+def _bad_request(description: str) -> JSONResponse:
+    return JSONResponse({"error": "invalid_request", "error_description": description}, 400)
 
 
 async def _json_object(request: Request) -> dict | None:
@@ -52,18 +52,18 @@ async def _json_object(request: Request) -> dict | None:
 
 
 @router.get("/capabilities")
-async def capabilities(request: Request) -> ORJSONResponse:
+async def capabilities(request: Request) -> JSONResponse:
     caps = list(CAPABILITIES)
     payload: dict = {"interface_version": INTERFACE_VERSION, "capabilities": caps}
     mtls_base_url = getattr(request.app.state, "conformance_mtls_base_url", None)
     if isinstance(mtls_base_url, str) and mtls_base_url:
         caps.append("mtls")
         payload["mtls"] = {"base_url": mtls_base_url}
-    return ORJSONResponse(payload)
+    return JSONResponse(payload)
 
 
 @router.post("/clock")
-async def advance_clock(request: Request) -> ORJSONResponse:
+async def advance_clock(request: Request) -> JSONResponse:
     body = await _json_object(request)
     if body is None:
         return _bad_request("body must be a JSON object")
@@ -74,20 +74,20 @@ async def advance_clock(request: Request) -> ORJSONResponse:
     if not 0 <= seconds <= clock.MAX_ADVANCE_SECS:
         return _bad_request(f"advance_seconds must be between 0 and {clock.MAX_ADVANCE_SECS}")
     clock.advance(seconds)
-    return ORJSONResponse({"now": int(clock.time())})
+    return JSONResponse({"now": int(clock.time())})
 
 
 @router.post("/dpop-nonce")
-async def set_dpop_nonce_mode(request: Request) -> ORJSONResponse:
+async def set_dpop_nonce_mode(request: Request) -> JSONResponse:
     body = await _json_object(request)
     if body is None or not isinstance(body.get("required"), bool):
         return _bad_request("required must be a boolean")
     request.app.state.dpop_nonce_issuer.require_all = body["required"]
-    return ORJSONResponse({"required": body["required"]})
+    return JSONResponse({"required": body["required"]})
 
 
 @router.post("/storage-fault")
-async def set_storage_fault(request: Request) -> ORJSONResponse:
+async def set_storage_fault(request: Request) -> JSONResponse:
     """Inject (or clear) a storage-health failure observable by `/ready`.
 
     Contract 7.9: only a single boolean `enabled` key is accepted; anything
@@ -100,4 +100,4 @@ async def set_storage_fault(request: Request) -> ORJSONResponse:
         return _bad_request("body must be an object with a boolean enabled field")
     enabled = body["enabled"]
     request.app.state.storage_fault = enabled
-    return ORJSONResponse({"enabled": enabled})
+    return JSONResponse({"enabled": enabled})

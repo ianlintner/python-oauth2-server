@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import jwt
 from fastapi import APIRouter, Request, Response
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.config import Config
 from oauth2_server.errors import OAuthError, oauth_error
@@ -99,7 +99,7 @@ def _introspection_response(request: Request, body: dict, client: Client) -> Res
             media_type=INTROSPECTION_JWT_MEDIA_TYPE,
         )
     else:
-        response = ORJSONResponse(body)
+        response = JSONResponse(body)
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -299,7 +299,7 @@ async def introspect(request: Request) -> Response:
 
 
 @router.post("/revoke")
-async def revoke(request: Request) -> ORJSONResponse:
+async def revoke(request: Request) -> JSONResponse:
     form = dict(await request.form())
     storage = request.app.state.storage
     config = request.app.state.config
@@ -327,6 +327,6 @@ async def revoke(request: Request) -> ORJSONResponse:
         request.app.state.metrics.oauth_token_revoked_total.inc()
         emit_event(event_bus, "token_revoked", user_id=row.user_id, client_id=row.client_id)
 
-    response = ORJSONResponse({})
+    response = JSONResponse({})
     response.headers["Cache-Control"] = "no-store"
     return response

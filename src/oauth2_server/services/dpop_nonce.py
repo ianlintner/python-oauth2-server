@@ -31,7 +31,7 @@ import re
 import secrets
 import struct
 
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.services.dpop import DpopError, DpopValidated
 from oauth2_server import clock
@@ -124,17 +124,17 @@ class DpopNonceIssuer:
             raise DpopNonceError("stale", "DPoP nonce is expired or not yet valid")
 
 
-def use_dpop_nonce_response(issuer: DpopNonceIssuer, description: str) -> ORJSONResponse:
+def use_dpop_nonce_response(issuer: DpopNonceIssuer, description: str) -> JSONResponse:
     """Build the RFC 9449 §8 `use_dpop_nonce` challenge: HTTP 400, a fresh
     `DPoP-Nonce` response header, and a JSON error body."""
-    return ORJSONResponse(
+    return JSONResponse(
         {"error": "use_dpop_nonce", "error_description": description},
         status_code=400,
         headers={"DPoP-Nonce": issuer.issue()},
     )
 
 
-def enforce_dpop_nonce(validated: DpopValidated, issuer: DpopNonceIssuer) -> ORJSONResponse | None:
+def enforce_dpop_nonce(validated: DpopValidated, issuer: DpopNonceIssuer) -> JSONResponse | None:
     """Gate a validated DPoP proof on carrying a fresh server-issued nonce.
 
     Ported from `enforce_dpop_nonce` (dpop.rs lines 124-150), called only

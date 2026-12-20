@@ -7,7 +7,7 @@ import secrets
 import uuid
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from oauth2_server.models import Client, ClientRegistration, ClientRegistrationResponse
@@ -33,8 +33,8 @@ from oauth2_server import clock
 router = APIRouter()
 
 
-def _registration_error(description: str) -> ORJSONResponse:
-    return ORJSONResponse(
+def _registration_error(description: str) -> JSONResponse:
+    return JSONResponse(
         {"error": "invalid_client_metadata", "error_description": description},
         status_code=400,
         headers={"Cache-Control": "no-store"},
@@ -73,10 +73,10 @@ def _policy_error(reg: ClientRegistration, config, *, trusted: bool) -> str | No
 
 
 @router.post("/register")
-async def register_client(request: Request) -> ORJSONResponse:
+async def register_client(request: Request) -> JSONResponse:
     config = request.app.state.config
     if not config.dynamic_registration_enabled:
-        return ORJSONResponse(
+        return JSONResponse(
             {
                 "error": "access_denied",
                 "error_description": "dynamic client registration is disabled",
@@ -93,7 +93,7 @@ async def register_client(request: Request) -> ORJSONResponse:
     if initial_token:
         presented = _presented_bearer(request)
         if presented is None or not _secrets_equal(presented, initial_token):
-            return ORJSONResponse(
+            return JSONResponse(
                 {
                     "error": "invalid_token",
                     "error_description": "a valid initial access token is required",
@@ -103,7 +103,7 @@ async def register_client(request: Request) -> ORJSONResponse:
             )
         trusted = True
     elif not config.dynamic_registration_anonymous:
-        return ORJSONResponse(
+        return JSONResponse(
             {
                 "error": "access_denied",
                 "error_description": "dynamic client registration is not open",
@@ -264,7 +264,7 @@ async def register_client(request: Request) -> ORJSONResponse:
         frontchannel_logout_session_required=reg.frontchannel_logout_session_required,
         post_logout_redirect_uris=reg.post_logout_redirect_uris,
     )
-    return ORJSONResponse(
+    return JSONResponse(
         response_body.model_dump(exclude_none=True),
         status_code=201,
         headers={"Cache-Control": "no-store"},

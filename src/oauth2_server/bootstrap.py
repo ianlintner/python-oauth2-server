@@ -19,10 +19,7 @@ async def seed_admin_user(storage: Storage, config: Config) -> bool:
     if not config.seed_password:
         return False
     if len(config.seed_password) < _MIN_SEED_PASSWORD_LEN:
-        logger.warning(
-            "seed admin user skipped: OAUTH2_SEED_PASSWORD is shorter than %d characters",
-            _MIN_SEED_PASSWORD_LEN,
-        )
+        logger.warning("seed admin user skipped: minimum credential length not met")
         return False
     if await storage.get_user_by_username(config.seed_username) is not None:
         return False

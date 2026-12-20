@@ -24,7 +24,7 @@ from urllib.parse import quote, urlparse
 import httpx
 import jwt
 from fastapi import APIRouter, BackgroundTasks, Request
-from fastapi.responses import HTMLResponse, ORJSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from oauth2_server.keys import KeySet, rsa_public_key
 from oauth2_server.models import Client
@@ -49,8 +49,8 @@ class _InvalidHint(Exception):
     """Raised internally when `id_token_hint` fails to decode/verify."""
 
 
-def _error(description: str, status: int = 400) -> ORJSONResponse:
-    return ORJSONResponse(
+def _error(description: str, status: int = 400) -> JSONResponse:
+    return JSONResponse(
         {"error": "invalid_request", "error_description": description},
         status_code=status,
     )
@@ -381,7 +381,7 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     if redirect_url:
         return RedirectResponse(redirect_url, status_code=302)
 
-    return ORJSONResponse({"status": "logged_out"})
+    return JSONResponse({"status": "logged_out"})
 
 
 _CHECK_SESSION_HTML = """<!doctype html>

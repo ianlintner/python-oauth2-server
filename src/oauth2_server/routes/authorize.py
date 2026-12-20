@@ -78,10 +78,10 @@ from urllib.parse import parse_qsl, urlencode
 from oauth2_server import clock
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, ORJSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.responses import Response
 
-from oauth2_server.errors import OAuthError
+from oauth2_server.errors import OAuthError, public_description
 from oauth2_server.models import Grant
 from oauth2_server.services.consent import PendingConsent, scope_label
 from oauth2_server.services.clients import redirect_uri_matches
@@ -155,11 +155,12 @@ def _strip_reauth_params(query: str) -> str:
     return urlencode(kept)
 
 
-def _error_page(status: int, error: str, description: str) -> ORJSONResponse:
-    return ORJSONResponse({"error": error, "error_description": description}, status_code=status)
+def _error_page(status: int, error: str, description: str) -> JSONResponse:
+    body = {"error": error, "error_description": public_description(description)}
+    return JSONResponse(body, status_code=status)
 
 
-def _oauth_error_page(exc: OAuthError) -> ORJSONResponse:
+def _oauth_error_page(exc: OAuthError) -> JSONResponse:
     return _error_page(exc.status, exc.error, exc.description or "")
 
 
@@ -182,7 +183,7 @@ def _deliver_error(
             response_mode,
             redirect_uri,
             error=error,
-            error_description=description,
+            error_description=public_description(description) if description is not None else None,
             state=state,
             iss=issuer,
         )
@@ -887,8 +888,8 @@ async def _issue_authorization_response(
             # RS256 configured with no usable signing key — a server-side
             # misconfiguration, not the client's fault, and not something to
             # hand to the redirect channel.
-            logger.error("hybrid id_token minting failed: %s", exc)
-            return _error_page(500, "server_error", str(exc))
+            logger.error("hybrid id_token minting failed: %r", exc)
+            return _error_page(500, "server_error", "ID token issuance failed")
 
     try:
         return success_response(

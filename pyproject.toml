@@ -1,6 +1,9 @@
 [project]
 name = "oauth2-server"
 version = "0.1.0"
+description = "OAuth 2.0 and OpenID Connect authorization server built with FastAPI"
+readme = "README.md"
+authors = [{ name = "Ian Lintner" }]
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
@@ -13,7 +16,6 @@ dependencies = [
     "asyncpg>=0.32.0",
     "pyjwt>=2.15.1",
     "argon2-cffi>=23.1",
-    "orjson>=3.13.0",
     "python-multipart>=0.0.32",
     "itsdangerous>=2.2",
     "cryptography>=50.0.2",
@@ -22,6 +24,13 @@ dependencies = [
     "prometheus-client>=0.26.0",
     "pyyaml>=6.0.2",
 ]
+
+[project.urls]
+Repository = "https://github.com/ianlintner/python-oauth2-server"
+Issues = "https://github.com/ianlintner/python-oauth2-server/issues"
+
+[project.scripts]
+oauth2-migrate = "oauth2_server.migrate_cli:main"
 
 [project.optional-dependencies]
 mongo = ["motor>=3.5"]

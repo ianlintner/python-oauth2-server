@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -76,7 +78,10 @@ async def test_confidential_registration_returns_secret(client):
     assert body["client_secret"]
     assert body["client_secret_expires_at"] == 0
     assert body["registration_access_token"]
-    assert body["registration_client_uri"].startswith("https://auth.example.com")
+    uri = urlparse(body["registration_client_uri"])
+    assert uri.scheme == "https"
+    assert uri.netloc == "auth.example.com"
+    assert uri.path == f"/connect/register/{body['client_id']}"
 
 
 async def test_registered_client_can_get_token():

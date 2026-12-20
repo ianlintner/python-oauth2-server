@@ -116,11 +116,7 @@ jobs:
           sarif_file: semgrep.sarif
           category: semgrep
 
-  # Advisory-only: non-blocking (see also `continue-on-error` on its steps).
-  # Python dependency advisory scan (pip-audit) against the frozen lock.
-  # A non-zero pip-audit exit is reported in the job summary but does not fail
-  # the workflow. Maintainers who want a blocking gate should drop
-  # `continue-on-error` and the trailing `exit 0` below.
+  # Block on vulnerabilities or audit errors in the image's runtime dependencies.
   pip-audit:
     runs-on: ubuntu-latest
     permissions:
@@ -134,37 +130,29 @@ jobs:
         with:
           python-version: "3.12"
 
-      # `uv export` emits `-e .` for the local project. pip-audit with
-      # `--strict --disable-pip` cannot hash an editable local path and aborts
-      # ("requirement --editable . does not contain a hash"), so the export is
-      # filtered to PyPI requirements only and the audit runs on that file.
+      # Keep lock hashes but omit the local editable project, not its dependencies.
       - name: Export locked runtime requirements
         run: |
           set -euo pipefail
-          uv export --frozen --no-dev --format requirements-txt \
-            | grep -v '^-e ' > "$RUNNER_TEMP/req.txt"
+          uv export --frozen --no-dev --extra mongo --extra otel --format requirements-txt \
+            --no-emit-project -o "$RUNNER_TEMP/req.txt" --quiet
           if ! grep -q '^[A-Za-z0-9]' "$RUNNER_TEMP/req.txt"; then
             echo "::error::filtered requirements file is empty; refusing a no-op audit"
             exit 1
           fi
           echo "Auditing $(grep -c '^[A-Za-z0-9]' "$RUNNER_TEMP/req.txt") pinned requirements"
 
-      - name: Audit dependencies (advisory-only, non-blocking)
-        continue-on-error: true
+      - name: Audit production dependencies
         run: |
-          set +e
           uvx pip-audit --strict --disable-pip \
             -r "$RUNNER_TEMP/req.txt" --format json \
             --output "$RUNNER_TEMP/pip-audit.json"
-          audit_rc=$?
+      - name: Summarize audit findings
+        if: always()
+        run: |
           {
-            echo "### pip-audit (advisory-only, non-blocking)"
+            echo "### pip-audit (production dependencies)"
             echo ""
-            if [ "$audit_rc" -ne 0 ]; then
-              echo "> :warning: pip-audit exited ${audit_rc} (vulnerabilities or audit error)."
-              echo "> This job is advisory and does not block the PR. Review the table below."
-              echo ""
-            fi
             echo "| Package | Version | ID | Fix versions |"
             echo "|---|---|---|---|"
             if [ ! -s "$RUNNER_TEMP/pip-audit.json" ]; then
@@ -179,10 +167,9 @@ jobs:
                          fixes: ((.fix_versions // []) | join(", "))}]
                 | unique_by(.k)
                 | .[] | "| \(.name) | \(.version) | \(.id) | \(.fixes) |"' \
-                "$RUNNER_TEMP/pip-audit.json" || true
+                "$RUNNER_TEMP/pip-audit.json"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          exit 0
 
   # Advisory-only: non-blocking (see also `continue-on-error` on the run step).
   # Python AST-level security lint (bandit) over the source tree. Findings are

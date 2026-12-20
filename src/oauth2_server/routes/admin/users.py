@@ -23,7 +23,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 
 from oauth2_server.models import User
@@ -54,8 +54,8 @@ class UserUpdateBody(BaseModel):
     enabled: StrictBool | None = None
 
 
-def _user_not_found() -> ORJSONResponse:
-    return ORJSONResponse({"error": "user not found"}, status_code=404)
+def _user_not_found() -> JSONResponse:
+    return JSONResponse({"error": "user not found"}, status_code=404)
 
 
 def _user_info(user: User) -> dict:
@@ -92,25 +92,25 @@ async def list_users(
     sort_by: str | None = None,
     sort_dir: str = "desc",
     search: str | None = None,
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     q = ListQuery(limit=limit, offset=offset, sort_by=sort_by, sort_dir=sort_dir, search=search)
     items, total = await storage.list_users_page(q)
     body = page_envelope([_user_info(u) for u in items], total, q.effective_limit(), q.offset)
-    return ORJSONResponse(body)
+    return JSONResponse(body)
 
 
 _MIN_PASSWORD_LENGTH = 8
 
 
-def _check_password_length(password: str) -> ORJSONResponse | None:
+def _check_password_length(password: str) -> JSONResponse | None:
     """Return the 400 response for a too-short password, or `None` if acceptable.
 
     Shared by every admin path that sets a password so they apply one rule.
     Length is measured in characters and the value is not trimmed.
     """
     if len(password) < _MIN_PASSWORD_LENGTH:
-        return ORJSONResponse(
+        return JSONResponse(
             {
                 "error": "weak_password",
                 "error_description": f"password must be at least {_MIN_PASSWORD_LENGTH} characters",
@@ -121,7 +121,7 @@ def _check_password_length(password: str) -> ORJSONResponse | None:
 
 
 @router.post("/users", status_code=201)
-async def create_user(request: Request, actor: AdminActor = AdminDep) -> ORJSONResponse:
+async def create_user(request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
@@ -130,7 +130,7 @@ async def create_user(request: Request, actor: AdminActor = AdminDep) -> ORJSONR
     email = str(body.get("email") or "").strip()
     password = str(body.get("password") or "")
     if not username or not email or not password:
-        return ORJSONResponse(
+        return JSONResponse(
             {
                 "error": "invalid_request",
                 "error_description": "username, email, password are required",
@@ -143,7 +143,7 @@ async def create_user(request: Request, actor: AdminActor = AdminDep) -> ORJSONR
         return weak
 
     if await storage.get_user_by_username(username) is not None:
-        return ORJSONResponse(
+        return JSONResponse(
             {"error": "already_exists", "error_description": "username already registered"},
             status_code=409,
         )
@@ -171,22 +171,20 @@ async def create_user(request: Request, actor: AdminActor = AdminDep) -> ORJSONR
         build_audit(request, actor, "user.create", "user", user.id, {"username": username}),
     )
 
-    return ORJSONResponse(_user_response(user), status_code=201)
+    return JSONResponse(_user_response(user), status_code=201)
 
 
 @router.get("/users/{user_id}")
-async def get_user(user_id: str, request: Request) -> ORJSONResponse:
+async def get_user(user_id: str, request: Request) -> JSONResponse:
     storage = request.app.state.storage
     user = await storage.get_user_by_id(user_id)
     if user is None:
         return _user_not_found()
-    return ORJSONResponse(_user_info(user))
+    return JSONResponse(_user_info(user))
 
 
 @router.put("/users/{user_id}")
-async def update_user(
-    user_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+async def update_user(user_id: str, request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     user = await storage.get_user_by_id(user_id)
@@ -234,13 +232,11 @@ async def update_user(
         ),
     )
 
-    return ORJSONResponse(_user_response(updated))
+    return JSONResponse(_user_response(updated))
 
 
 @router.delete("/users/{user_id}")
-async def delete_user(
-    user_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+async def delete_user(user_id: str, request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     user = await storage.get_user_by_id(user_id)
@@ -256,18 +252,18 @@ async def delete_user(
         build_audit(request, actor, "user.delete", "user", user_id, {"username": user.username}),
     )
 
-    return ORJSONResponse({"message": "User deleted"})
+    return JSONResponse({"message": "User deleted"})
 
 
 @router.post("/users/{user_id}/enabled")
 async def set_user_enabled(
     user_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
     if not isinstance(body.get("enabled"), bool):
-        return ORJSONResponse(
+        return JSONResponse(
             {"error": "invalid_request", "error_description": "enabled must be a boolean"},
             status_code=400,
         )
@@ -290,20 +286,20 @@ async def set_user_enabled(
         ),
     )
 
-    return ORJSONResponse({"enabled": enabled})
+    return JSONResponse({"enabled": enabled})
 
 
 @router.post("/users/{user_id}/role")
 async def set_user_role(
     user_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
     role = body.get("role")
 
     if role not in _VALID_ROLES:
-        return ORJSONResponse(
+        return JSONResponse(
             {"error": "invalid_request", "error_description": "role must be 'admin' or 'user'"},
             status_code=400,
         )
@@ -316,13 +312,13 @@ async def set_user_role(
         build_audit(request, actor, "user.set_role", "user", user_id, {"role": role}),
     )
 
-    return ORJSONResponse({"role": role})
+    return JSONResponse({"role": role})
 
 
 @router.post("/users/{user_id}/password")
 async def reset_user_password(
     user_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
@@ -342,4 +338,4 @@ async def reset_user_password(
         build_audit(request, actor, "user.reset_password", "user", user_id, {}),
     )
 
-    return ORJSONResponse({"message": "Password reset"})
+    return JSONResponse({"message": "Password reset"})

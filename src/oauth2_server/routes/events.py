@@ -13,7 +13,7 @@ import hmac
 import logging
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from oauth2_server.services.events_bus import EventEnvelope
@@ -30,8 +30,8 @@ def _extract_bearer(header: str | None) -> str | None:
     return token or None
 
 
-def _unauthorized() -> ORJSONResponse:
-    return ORJSONResponse(
+def _unauthorized() -> JSONResponse:
+    return JSONResponse(
         {"error": "invalid_token", "error_description": "Missing or invalid bearer token"},
         status_code=401,
         headers={"WWW-Authenticate": "Bearer"},
@@ -57,7 +57,7 @@ def _bearer_matches(presented: str, expected: str) -> bool:
 
 
 @router.post("/ingest")
-async def ingest(request: Request) -> ORJSONResponse:
+async def ingest(request: Request) -> JSONResponse:
     config = request.app.state.config
 
     # --- Auth guard first (Rust parity ordering, research doc `endpoints`):
@@ -68,24 +68,24 @@ async def ingest(request: Request) -> ORJSONResponse:
     if not config.events_public_ingest:
         expected = config.events_ingest_bearer_token
         if not expected:
-            return ORJSONResponse({"error": "event_ingest_auth_not_configured"}, status_code=503)
+            return JSONResponse({"error": "event_ingest_auth_not_configured"}, status_code=503)
         presented = _extract_bearer(request.headers.get("authorization"))
         if presented is None or not _bearer_matches(presented, expected):
             return _unauthorized()
 
     event_bus = request.app.state.event_bus
     if event_bus is None:
-        return ORJSONResponse({"error": "eventing_disabled"}, status_code=503)
+        return JSONResponse({"error": "eventing_disabled"}, status_code=503)
 
     try:
         body = await request.json()
     except ValueError:
-        return ORJSONResponse({"error": "invalid_request"}, status_code=400)
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
 
     try:
         envelope = EventEnvelope.model_validate(body)
     except ValidationError:
-        return ORJSONResponse({"error": "invalid_request"}, status_code=400)
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
 
     # `Idempotency-Key` header (trimmed, non-empty) overrides any
     # `idempotency_key` already inside the envelope body; falling back to
@@ -95,7 +95,7 @@ async def ingest(request: Request) -> ORJSONResponse:
 
     idempotency_store = request.app.state.event_idempotency
     if await idempotency_store.is_duplicate_and_record(idempotency_key):
-        return ORJSONResponse(
+        return JSONResponse(
             {
                 "status": "duplicate",
                 "idempotency_key": idempotency_key,
@@ -110,7 +110,7 @@ async def ingest(request: Request) -> ORJSONResponse:
     request.app.state.events.push(envelope.model_dump(mode="json"))
     event_bus.publish_best_effort(envelope)
 
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "status": "accepted",
             "idempotency_key": idempotency_key,
@@ -121,9 +121,9 @@ async def ingest(request: Request) -> ORJSONResponse:
 
 
 @router.get("/health")
-async def health(request: Request) -> ORJSONResponse:
+async def health(request: Request) -> JSONResponse:
     event_bus = request.app.state.event_bus
     if event_bus is None:
-        return ORJSONResponse({"enabled": False, "plugins": []})
+        return JSONResponse({"enabled": False, "plugins": []})
     plugins = await event_bus.health()
-    return ORJSONResponse({"enabled": True, "plugins": plugins})
+    return JSONResponse({"enabled": True, "plugins": plugins})

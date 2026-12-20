@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.keys import generate_signing_key
 from oauth2_server.routes.admin._util import _json_body
@@ -40,14 +40,12 @@ _WARNING = (
 )
 
 
-def _invalid_request(message: str) -> ORJSONResponse:
-    return ORJSONResponse(
-        {"error": "invalid_request", "error_description": message}, status_code=400
-    )
+def _invalid_request(message: str) -> JSONResponse:
+    return JSONResponse({"error": "invalid_request", "error_description": message}, status_code=400)
 
 
 @router.post("/keys/rotate")
-async def rotate_key(request: Request, actor: AdminActor = AdminDep) -> ORJSONResponse:
+async def rotate_key(request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     body = await _json_body(request)
     config = request.app.state.config
     keyset = request.app.state.keyset
@@ -91,7 +89,7 @@ async def rotate_key(request: Request, actor: AdminActor = AdminDep) -> ORJSONRe
         ),
     )
 
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "kid": new_key.kid,
             "algorithm": new_key.algorithm,
@@ -103,9 +101,9 @@ async def rotate_key(request: Request, actor: AdminActor = AdminDep) -> ORJSONRe
 
 
 @router.get("/keys")
-async def list_keys(request: Request) -> ORJSONResponse:
+async def list_keys(request: Request) -> JSONResponse:
     keyset = request.app.state.keyset
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "keys": [
                 {

@@ -25,7 +25,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.models import Token
 from oauth2_server.routes.admin._util import _json_body
@@ -36,8 +36,8 @@ from oauth2_server.storage.paging import ListQuery, page_envelope
 router = APIRouter()
 
 
-def _token_not_found() -> ORJSONResponse:
-    return ORJSONResponse({"error": "token not found"}, status_code=404)
+def _token_not_found() -> JSONResponse:
+    return JSONResponse({"error": "token not found"}, status_code=404)
 
 
 def _token_info(token: Token) -> dict:
@@ -63,29 +63,29 @@ async def list_tokens(
     sort_dir: str = "desc",
     search: str | None = None,
     status: str | None = None,
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     q = ListQuery(
         limit=limit, offset=offset, sort_by=sort_by, sort_dir=sort_dir, search=search, status=status
     )
     items, total = await storage.list_tokens_page(q)
     body = page_envelope([_token_info(t) for t in items], total, q.effective_limit(), q.offset)
-    return ORJSONResponse(body)
+    return JSONResponse(body)
 
 
 @router.get("/tokens/{token_id}")
-async def get_token(token_id: str, request: Request) -> ORJSONResponse:
+async def get_token(token_id: str, request: Request) -> JSONResponse:
     storage = request.app.state.storage
     token = await storage.get_token_by_id(token_id)
     if token is None:
         return _token_not_found()
-    return ORJSONResponse(_token_info(token))
+    return JSONResponse(_token_info(token))
 
 
 @router.post("/tokens/{token_id}/revoke")
 async def revoke_token_by_id(
     token_id: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     token = await storage.get_token_by_id(token_id)
@@ -97,11 +97,11 @@ async def revoke_token_by_id(
             events,
             build_audit(request, actor, "token.revoke", "token", token.id, {}),
         )
-    return ORJSONResponse({"message": "Token revoked"})
+    return JSONResponse({"message": "Token revoked"})
 
 
 @router.post("/tokens/revoke-by-user")
-async def revoke_tokens_by_user(request: Request, actor: AdminActor = AdminDep) -> ORJSONResponse:
+async def revoke_tokens_by_user(request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
@@ -117,11 +117,11 @@ async def revoke_tokens_by_user(request: Request, actor: AdminActor = AdminDep) 
         ),
     )
 
-    return ORJSONResponse({"revoked": count})
+    return JSONResponse({"revoked": count})
 
 
 @router.post("/tokens/revoke-by-client")
-async def revoke_tokens_by_client(request: Request, actor: AdminActor = AdminDep) -> ORJSONResponse:
+async def revoke_tokens_by_client(request: Request, actor: AdminActor = AdminDep) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     body = await _json_body(request)
@@ -137,4 +137,4 @@ async def revoke_tokens_by_client(request: Request, actor: AdminActor = AdminDep
         ),
     )
 
-    return ORJSONResponse({"revoked": count})
+    return JSONResponse({"revoked": count})

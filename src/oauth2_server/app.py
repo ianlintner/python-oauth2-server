@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from starlette.middleware.sessions import SessionMiddleware
 
 from oauth2_server.bootstrap import seed_admin_user, warn_tls_clients_without_subject_dn
@@ -69,7 +69,7 @@ def create_app(
     *,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[Any]] | None = None,
 ) -> FastAPI:
-    app = FastAPI(default_response_class=ORJSONResponse, lifespan=lifespan)
+    app = FastAPI(default_response_class=JSONResponse, lifespan=lifespan)
     app.state.config = config
     app.state.conformance_mtls_proxy_token = None
     app.state.conformance_mtls_base_url = None
@@ -183,7 +183,7 @@ def create_app(
 
     @app.exception_handler(UnsupportedMediaTypeError)
     async def _unsupported_media_type_handler(request: Request, exc: UnsupportedMediaTypeError):
-        return ORJSONResponse(
+        return JSONResponse(
             {
                 "error": "invalid_request",
                 "error_description": "Content-Type must be application/json",

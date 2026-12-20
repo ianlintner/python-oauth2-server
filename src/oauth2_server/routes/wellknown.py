@@ -17,7 +17,7 @@ import hmac
 
 import jwt
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from oauth2_server.keys import SigningKey, jwk_from_rs256_key
@@ -210,10 +210,10 @@ def _discovery_body(
 
 @router.get("/.well-known/openid-configuration")
 @router.get("/.well-known/oauth-authorization-server")
-async def openid_configuration(request: Request) -> ORJSONResponse:
+async def openid_configuration(request: Request) -> JSONResponse:
     config = request.app.state.config
     keyset = request.app.state.keyset
-    return ORJSONResponse(
+    return JSONResponse(
         _discovery_document(
             config.issuer,
             config.id_token_alg,
@@ -226,7 +226,7 @@ async def openid_configuration(request: Request) -> ORJSONResponse:
 
 
 @router.get("/.well-known/jwks.json")
-async def jwks(request: Request) -> ORJSONResponse:
+async def jwks(request: Request) -> JSONResponse:
     config = request.app.state.config
     keyset = request.app.state.keyset
 
@@ -251,17 +251,17 @@ async def jwks(request: Request) -> ORJSONResponse:
             del jwk["kid"]
         keys = [jwk]
 
-    response = ORJSONResponse({"keys": keys})
+    response = JSONResponse({"keys": keys})
     response.headers["Cache-Control"] = "public, max-age=3600"
     return response
 
 
 @router.get("/.well-known/oauth-protected-resource")
-async def protected_resource_metadata(request: Request) -> ORJSONResponse:
+async def protected_resource_metadata(request: Request) -> JSONResponse:
     """RFC 9728 OAuth 2.0 Protected Resource Metadata."""
     config = request.app.state.config
     base = config.issuer.rstrip("/")
-    response = ORJSONResponse(
+    response = JSONResponse(
         {
             "resource": base,
             "authorization_servers": [base],
@@ -278,7 +278,7 @@ async def protected_resource_metadata(request: Request) -> ORJSONResponse:
 
 
 @router.get("/.well-known/oauth-authorization-server/status")
-async def token_status_list(request: Request) -> ORJSONResponse:
+async def token_status_list(request: Request) -> JSONResponse:
     """Token status-list stub (Task 3, phase 4a) — Rust handler parity.
 
     This is a fixed, non-functional placeholder: no real per-token
@@ -286,7 +286,7 @@ async def token_status_list(request: Request) -> ORJSONResponse:
     """
     config = request.app.state.config
     base = config.issuer.rstrip("/")
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "status_list": _STATUS_LIST_STUB,
             "issuer": base,
@@ -295,18 +295,18 @@ async def token_status_list(request: Request) -> ORJSONResponse:
     )
 
 
-def _missing_token_response(issuer: str) -> ORJSONResponse:
+def _missing_token_response(issuer: str) -> JSONResponse:
     metadata_url = f"{issuer.rstrip('/')}/.well-known/oauth-protected-resource"
-    return ORJSONResponse(
+    return JSONResponse(
         {"error": "invalid_token", "error_description": "Missing access token"},
         status_code=401,
         headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"'},
     )
 
 
-def _invalid_token_response(description: str, issuer: str) -> ORJSONResponse:
+def _invalid_token_response(description: str, issuer: str) -> JSONResponse:
     metadata_url = f"{issuer.rstrip('/')}/.well-known/oauth-protected-resource"
-    return ORJSONResponse(
+    return JSONResponse(
         {"error": "invalid_token", "error_description": description},
         status_code=401,
         headers={
@@ -315,21 +315,21 @@ def _invalid_token_response(description: str, issuer: str) -> ORJSONResponse:
     )
 
 
-def _dpop_invalid_token_response(description: str) -> ORJSONResponse:
+def _dpop_invalid_token_response(description: str) -> JSONResponse:
     """RFC 9449 §7.1: a DPoP-bound token's failures are challenged with the
     `DPoP` scheme, so a client knows to retry with a proof rather than
     re-sending the same Bearer request."""
-    return ORJSONResponse(
+    return JSONResponse(
         {"error": "invalid_token", "error_description": description},
         status_code=401,
         headers={"WWW-Authenticate": 'DPoP error="invalid_token"'},
     )
 
 
-def _resource_nonce_challenge(as_challenge: ORJSONResponse) -> ORJSONResponse:
+def _resource_nonce_challenge(as_challenge: JSONResponse) -> JSONResponse:
     """Re-shape the AS-side `use_dpop_nonce` 400 (which carries the fresh
     `DPoP-Nonce`) into the RFC 9449 §9 resource-server 401."""
-    return ORJSONResponse(
+    return JSONResponse(
         {"error": "use_dpop_nonce", "error_description": "DPoP proof nonce required or stale"},
         status_code=401,
         headers={
@@ -347,7 +347,7 @@ _USERINFO_AUTH_SCHEMES = frozenset({"bearer", "dpop"})
 
 def _enforce_token_binding(
     request: Request, config, token_str: str
-) -> tuple[ORJSONResponse | None, DpopValidated | None]:
+) -> tuple[JSONResponse | None, DpopValidated | None]:
     """Divergences 49/51: enforce an access token's `cnf` confirmation at the
     resource endpoint. Returns `(failure, dpop_validated)` — a 401 response on
     failure and `None` for the proof, or `(None, proof_or_None)` on success
@@ -452,7 +452,7 @@ def _enforce_token_binding(
 
 @router.get("/oauth/userinfo")
 @router.post("/oauth/userinfo")
-async def userinfo(request: Request) -> ORJSONResponse:
+async def userinfo(request: Request) -> JSONResponse:
     auth_header = request.headers.get("authorization", "")
     scheme, _, rest = auth_header.partition(" ")
     token_str = None
@@ -526,7 +526,7 @@ async def userinfo(request: Request) -> ORJSONResponse:
         if "profile" in scopes and selection.allows("preferred_username", user.username):
             response["preferred_username"] = user.username
 
-    result = ORJSONResponse(response)
+    result = JSONResponse(response)
     if token_client is not None and request.app.state.dpop_nonce_issuer.required_for(token_client):
         result.headers["DPoP-Nonce"] = request.app.state.dpop_nonce_issuer.issue()
     return result

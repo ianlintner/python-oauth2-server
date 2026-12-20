@@ -18,7 +18,7 @@ from __future__ import annotations
 from urllib.parse import parse_qsl
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.errors import OAuthError
 from oauth2_server.routes.token import client_auth_failure_response
@@ -34,8 +34,8 @@ router = APIRouter()
 _STRIPPED_KEYS = frozenset({"client_secret", "client_assertion", "client_assertion_type"})
 
 
-def _par_error(status: int, error: str, description: str) -> ORJSONResponse:
-    return ORJSONResponse(
+def _par_error(status: int, error: str, description: str) -> JSONResponse:
+    return JSONResponse(
         {"error": error, "error_description": description},
         status_code=status,
         headers={"Cache-Control": "no-store"},
@@ -43,7 +43,7 @@ def _par_error(status: int, error: str, description: str) -> ORJSONResponse:
 
 
 @router.post("/par")
-async def par(request: Request) -> ORJSONResponse:
+async def par(request: Request) -> JSONResponse:
     raw_body = await request.body()
     try:
         body_str = raw_body.decode("utf-8")
@@ -78,6 +78,6 @@ async def par(request: Request) -> ORJSONResponse:
     stored_params = {k: v for k, v in params.items() if k not in _STRIPPED_KEYS}
     request_uri = request.app.state.par_store.store(client_id, stored_params)
 
-    response = ORJSONResponse({"request_uri": request_uri, "expires_in": 60}, status_code=201)
+    response = JSONResponse({"request_uri": request_uri, "expires_in": 60}, status_code=201)
     response.headers["Cache-Control"] = "no-store"
     return response

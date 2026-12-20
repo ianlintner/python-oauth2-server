@@ -20,11 +20,12 @@ DURATION_SECS="${DURATION_SECS:-15}"
 AUTH=$(printf '%s:%s' "$CLIENT_ID" "$CLIENT_SECRET" | base64)
 
 echo "== Fetching an access token for the introspect benchmark =="
-TOKEN=$(curl -s -X POST "$BASE_URL/oauth/token" \
+TOKEN_RESPONSE=$(curl -fsS -X POST "$BASE_URL/oauth/token" \
   -H "Authorization: Basic $AUTH" \
   -d "grant_type=client_credentials" \
-  -d "scope=read" | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
-echo "Got token: ${TOKEN:0:12}..."
+  -d "scope=read")
+TOKEN=$(python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])' <<< "$TOKEN_RESPONSE")
+echo "Got token"
 
 BODY_TOKEN_FILE=$(mktemp)
 printf 'grant_type=client_credentials&scope=read' > "$BODY_TOKEN_FILE"
