@@ -50,7 +50,7 @@ async def test_provider_diagnostics_stay_in_one_log_line(
         return "access"
 
     async def fail(*args):
-        raise social.ProviderError("upstream\r\n\x00\t\x1b\x1f\x7fdiagnostic")
+        raise social.ProviderError("upstream\r\n\x00\t\x1b\x1f\x7f\x85\u2028\u2029diagnostic")
 
     monkeypatch.setattr(social, "exchange_code", exchange)
     monkeypatch.setattr(social, stage, fail)
@@ -63,7 +63,7 @@ async def test_provider_diagnostics_stay_in_one_log_line(
 
     messages = [r.getMessage() for r in caplog.records if r.name == social.__name__]
     assert len(messages) == 1
-    assert messages[0].endswith("google: upstreamdiagnostic")
+    assert messages[0].endswith("Google: upstreamdiagnostic")
     assert resp.status_code == 400
     assert resp.json() == {"error": error, "error_description": description}
 

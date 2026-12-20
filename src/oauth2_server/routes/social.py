@@ -69,7 +69,7 @@ router = APIRouter()
 
 
 def _log_field(value: str) -> str:
-    return re.sub(r"[\r\n\x00-\x1f\x7f]", "", value)
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", value)
 
 
 def _error(error: str, description: str, status: int) -> JSONResponse:
@@ -259,8 +259,8 @@ async def social_callback(provider: str, request: Request):
         )
     except ProviderError as exc:
         logger.warning(
-            "social login token exchange failed for %s: %s",
-            _log_field(provider),
+            "social login code exchange failed for %s: %s",
+            _log_field(DISPLAY_NAMES[provider]),
             _log_field(str(exc)),
         )
         return _error("token_exchange_failed", "Token exchange failed", 400)
@@ -279,7 +279,7 @@ async def social_callback(provider: str, request: Request):
         await breaker.record_failure()
         logger.warning(
             "social login userinfo fetch failed for %s: %s",
-            _log_field(provider),
+            _log_field(DISPLAY_NAMES[provider]),
             _log_field(str(exc)),
         )
         return _error("provider_error", "User info unavailable", 400)
