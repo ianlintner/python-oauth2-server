@@ -21,7 +21,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.models import DeviceAuthorization
 from oauth2_server.routes.admin.guard import AdminActor, AdminDep
@@ -56,18 +56,18 @@ async def list_devices(
     offset: int = 0,
     sort_by: str | None = None,
     sort_dir: str = "desc",
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     q = ListQuery(limit=limit, offset=offset, sort_by=sort_by, sort_dir=sort_dir)
     items, total = await storage.list_device_authorizations_page(q)
     body = page_envelope([_device_info(d) for d in items], total, q.effective_limit(), q.offset)
-    return ORJSONResponse(body)
+    return JSONResponse(body)
 
 
 @router.post("/device/{device_code}/expire")
 async def expire_device(
     device_code: str, request: Request, actor: AdminActor = AdminDep
-) -> ORJSONResponse:
+) -> JSONResponse:
     storage = request.app.state.storage
     events = request.app.state.events
     await storage.expire_device_authorization(device_code)
@@ -76,4 +76,4 @@ async def expire_device(
         events,
         build_audit(request, actor, "device.expire", "device", device_code, {}),
     )
-    return ORJSONResponse({"message": "Device code expired"})
+    return JSONResponse({"message": "Device code expired"})

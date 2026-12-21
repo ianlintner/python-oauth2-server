@@ -39,10 +39,10 @@ must stay reachable regardless of quota or circuit state.
 
 from __future__ import annotations
 
+import json
 import logging
 
-import orjson
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -110,8 +110,8 @@ async def _send_rate_limit_rejected(
     given before encoding (verified — `MutableHeaders`/`init_headers`
     normalize casing), so there is no way to get case-exact header names
     through it. Sending raw ASGI messages directly is the only way to
-    control wire-level header-name casing, hence the manual `orjson.dumps`
-    here instead of `ORJSONResponse` (which the rest of this codebase uses
+    control wire-level header-name casing, hence the manual `json.dumps`
+    here instead of `JSONResponse` (which the rest of this codebase uses
     freely — header casing doesn't matter anywhere else since HTTP header
     names are case-insensitive per RFC 7230 §3.2; this is purely to match
     a documented, if cosmetic, Rust behavioral detail).
@@ -122,7 +122,7 @@ async def _send_rate_limit_rejected(
     caller can't extract cacheable signal from a rate-limited request to
     those prefixes.
     """
-    payload = orjson.dumps(body)
+    payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     headers = [
         (b"content-type", b"application/json"),
         (b"content-length", str(len(payload)).encode()),
@@ -348,12 +348,12 @@ class ResilienceMiddleware:
     ) -> None:
         body = {"error": "service_unavailable", "error_description": _CIRCUIT_OPEN_DESCRIPTION}
         headers = {"Retry-After": str(circuit.open_secs), **dict(_SECURITY_HEADERS)}
-        response = ORJSONResponse(body, status_code=503, headers=headers)
+        response = JSONResponse(body, status_code=503, headers=headers)
         await response(scope, receive, send)
 
     @staticmethod
     async def _send_at_capacity(scope: Scope, receive: Receive, send: Send) -> None:
         body = {"error": "service_unavailable", "error_description": _AT_CAPACITY_DESCRIPTION}
         headers = {"Retry-After": "1", **dict(_SECURITY_HEADERS)}
-        response = ORJSONResponse(body, status_code=503, headers=headers)
+        response = JSONResponse(body, status_code=503, headers=headers)
         await response(scope, receive, send)

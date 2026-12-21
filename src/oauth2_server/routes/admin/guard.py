@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from fastapi import Depends, Request
-from fastapi.responses import ORJSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from oauth2_server.config import Config
 from oauth2_server.models import User
@@ -87,7 +87,7 @@ def user_is_admin(user: User | None, config: Config) -> bool:
 
 def _invalid_token_error() -> AdminAuthError:
     return AdminAuthError(
-        ORJSONResponse(
+        JSONResponse(
             {
                 "error": "invalid_token",
                 "error_description": "Bearer token is invalid or expired",
@@ -99,7 +99,7 @@ def _invalid_token_error() -> AdminAuthError:
 
 def _insufficient_scope_error() -> AdminAuthError:
     return AdminAuthError(
-        ORJSONResponse(
+        JSONResponse(
             {
                 "error": "insufficient_scope",
                 "error_description": "Token requires 'admin' scope",
@@ -115,7 +115,7 @@ def _login_required_error() -> AdminAuthError:
 
 def _insufficient_permissions_error() -> AdminAuthError:
     return AdminAuthError(
-        ORJSONResponse(
+        JSONResponse(
             {
                 "error": "insufficient_permissions",
                 "error_description": "Admin access required",

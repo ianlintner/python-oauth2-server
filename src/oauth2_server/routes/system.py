@@ -15,7 +15,7 @@ import logging
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request, Response
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from prometheus_client import generate_latest
 
 from oauth2_server.services.metrics import CONTENT_TYPE
@@ -38,9 +38,9 @@ async def metrics(request: Request) -> Response:
 
 
 @router.get("/health")
-async def health() -> ORJSONResponse:
+async def health() -> JSONResponse:
     # Always 200 — no dependency checks (that's /ready's job).
-    return ORJSONResponse(
+    return JSONResponse(
         {
             "status": "healthy",
             "service": "oauth2_server",
@@ -58,7 +58,7 @@ async def ready(request: Request) -> Response:
     # 200 so the runner's readiness polling remains usable.
     if getattr(request.app.state, "storage_fault", False):
         logger.warning("readiness check failed: injected storage fault")
-        return ORJSONResponse(
+        return JSONResponse(
             {"status": "unavailable", "checks": {"database": "unhealthy"}}, status_code=503
         )
     try:
@@ -73,7 +73,7 @@ async def ready(request: Request) -> Response:
         # can reach `/ready` is a real disclosure risk, not just cosmetic.
         # Log the detail server-side and return a generic body instead.
         logger.warning("readiness check failed", exc_info=True)
-        return ORJSONResponse(
+        return JSONResponse(
             {"status": "unavailable", "checks": {"database": "error"}}, status_code=503
         )
     body: dict = {"status": "ready", "checks": {"database": "ok"}}
@@ -82,4 +82,4 @@ async def ready(request: Request) -> Response:
     conformance = getattr(request.app.state, "conformance", None)
     if conformance is not None:
         body["conformance"] = conformance
-    return ORJSONResponse(body)
+    return JSONResponse(body)

@@ -21,7 +21,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Request
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 
 
 def _normalize_origin(value: str) -> str | None:
@@ -39,8 +39,8 @@ def _normalize_origin(value: str) -> str | None:
     return urlunsplit((parts.scheme.lower(), netloc, "", "", ""))
 
 
-def cross_origin_error() -> ORJSONResponse:
-    return ORJSONResponse(
+def cross_origin_error() -> JSONResponse:
+    return JSONResponse(
         {"error": "invalid_request", "error_description": "cross-origin request rejected"},
         status_code=403,
     )

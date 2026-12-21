@@ -43,7 +43,7 @@ from datetime import timedelta
 from urllib.parse import unquote_plus
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.config import Config
 from oauth2_server.errors import OAuthError, oauth_error
@@ -135,7 +135,7 @@ def _extract_client_id_for_penalty(form: dict, authorization_header: str | None)
 
 def _invalid_client_response(
     request: Request, client_id: str | None, description: str | None
-) -> ORJSONResponse:
+) -> JSONResponse:
     """Build the `401 invalid_client` response for `client_id`, first
     consuming a token from the invalid_client penalty bucket (RFC 9700
     §2.5, `app.state.invalid_client_limiter` — built in `create_app` only
@@ -168,13 +168,13 @@ def _invalid_client_response(
                 ),
                 "error_uri": None,
             }
-            return ORJSONResponse(body, status_code=429, headers={"Cache-Control": "no-store"})
+            return JSONResponse(body, status_code=429, headers={"Cache-Control": "no-store"})
     return oauth_error("invalid_client", description)
 
 
 def client_auth_failure_response(
     request: Request, form: dict, exc: OAuthError, *, authorization_header: str | None = None
-) -> ORJSONResponse:
+) -> JSONResponse:
     """Error response for a failed `ClientService.authenticate` call.
 
     Shared by every endpoint that authenticates a client (token,
@@ -286,11 +286,11 @@ def _salvage_subject_aud(subject: Token, presented: str) -> list[str] | None:
 
 
 def _with_dpop_nonce(
-    response: ORJSONResponse,
+    response: JSONResponse,
     client: Client,
     dpop_validated: DpopValidated | None,
     issuer: DpopNonceIssuer,
-) -> ORJSONResponse:
+) -> JSONResponse:
     """Divergence 53: attach a fresh `DPoP-Nonce` to a SUCCESSFUL response.
 
     RFC 9449 §8 lets the AS supply a nonce on any response, not just the 400
@@ -349,7 +349,7 @@ def _mint_id_token(
 
 
 @router.post("/token")
-async def token(request: Request) -> ORJSONResponse:
+async def token(request: Request) -> JSONResponse:
     form_data = await request.form()
 
     # RFC 6749 §3.2: request parameters MUST NOT be included more than once.
@@ -510,7 +510,7 @@ async def token(request: Request) -> ORJSONResponse:
             client_id=client.client_id,
             metadata={"scope": scope, "has_refresh_token": "false"},
         )
-        response = ORJSONResponse(token_response.model_dump(exclude_none=True))
+        response = JSONResponse(token_response.model_dump(exclude_none=True))
         response.headers["Cache-Control"] = "no-store"
         return _with_dpop_nonce(
             response, client, dpop_validated, request.app.state.dpop_nonce_issuer
@@ -681,9 +681,10 @@ async def token(request: Request) -> ORJSONResponse:
                     ),
                 )
             except ValueError as exc:
-                return oauth_error("server_error", str(exc), status=500)
+                logger.error("ID token issuance failed: %r", exc)
+                return oauth_error("server_error", "ID token issuance failed", status=500)
 
-        response = ORJSONResponse(token_response.model_dump(exclude_none=True))
+        response = JSONResponse(token_response.model_dump(exclude_none=True))
         response.headers["Cache-Control"] = "no-store"
         return _with_dpop_nonce(
             response, client, dpop_validated, request.app.state.dpop_nonce_issuer
@@ -846,9 +847,10 @@ async def token(request: Request) -> ORJSONResponse:
                     keyset,
                 )
             except ValueError as exc:
-                return oauth_error("server_error", str(exc), status=500)
+                logger.error("ID token issuance failed: %r", exc)
+                return oauth_error("server_error", "ID token issuance failed", status=500)
 
-        response = ORJSONResponse(token_response.model_dump(exclude_none=True))
+        response = JSONResponse(token_response.model_dump(exclude_none=True))
         response.headers["Cache-Control"] = "no-store"
         return _with_dpop_nonce(
             response, client, dpop_validated, request.app.state.dpop_nonce_issuer
@@ -880,7 +882,7 @@ async def token(request: Request) -> ORJSONResponse:
         # actually redeemed further down.
         new_interval = request.app.state.device_poll.observe(device_code, device.interval_seconds)
         if new_interval is not None:
-            return ORJSONResponse(
+            return JSONResponse(
                 {
                     "error": "slow_down",
                     "error_description": "polling too frequently; increase interval",
@@ -958,9 +960,10 @@ async def token(request: Request) -> ORJSONResponse:
                     keyset,
                 )
             except ValueError as exc:
-                return oauth_error("server_error", str(exc), status=500)
+                logger.error("ID token issuance failed: %r", exc)
+                return oauth_error("server_error", "ID token issuance failed", status=500)
 
-        response = ORJSONResponse(token_response.model_dump(exclude_none=True))
+        response = JSONResponse(token_response.model_dump(exclude_none=True))
         response.headers["Cache-Control"] = "no-store"
         return _with_dpop_nonce(
             response, client, dpop_validated, request.app.state.dpop_nonce_issuer
@@ -1128,7 +1131,7 @@ async def token(request: Request) -> ORJSONResponse:
             "expires_in": token_response.expires_in,
             "scope": token_response.scope,
         }
-        response = ORJSONResponse(body)
+        response = JSONResponse(body)
         response.headers["Cache-Control"] = "no-store"
         return _with_dpop_nonce(
             response, client, dpop_validated, request.app.state.dpop_nonce_issuer
@@ -1197,7 +1200,7 @@ async def token(request: Request) -> ORJSONResponse:
             client_id=client.client_id,
             metadata={"scope": scope, "has_refresh_token": "false"},
         )
-        response = ORJSONResponse(token_response.model_dump(exclude_none=True))
+        response = JSONResponse(token_response.model_dump(exclude_none=True))
         response.headers["Cache-Control"] = "no-store"
         return _with_dpop_nonce(
             response, client, dpop_validated, request.app.state.dpop_nonce_issuer

@@ -9,7 +9,7 @@ from `__init__.py` would create a circular import.
 from __future__ import annotations
 
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 
@@ -33,14 +33,14 @@ async def _json_body(request: Request) -> dict:
     return body if isinstance(body, dict) else {}
 
 
-def _validation_error_response(exc: ValidationError) -> ORJSONResponse:
+def _validation_error_response(exc: ValidationError) -> JSONResponse:
     """Turns the first Pydantic error into a 400 `invalid_request` — used so
     a hand-validated PUT body model never lets FastAPI's automatic 422
     escape (these models aren't wired as route parameters, so FastAPI never
     sees them; `_parse_body` below validates by hand instead)."""
     first = exc.errors()[0]
     field = ".".join(str(part) for part in first["loc"]) or "body"
-    return ORJSONResponse(
+    return JSONResponse(
         {"error": "invalid_request", "error_description": f"{field}: {first['msg']}"},
         status_code=400,
     )
@@ -48,7 +48,7 @@ def _validation_error_response(exc: ValidationError) -> ORJSONResponse:
 
 async def _parse_body(
     request: Request, model_cls: type[BaseModel]
-) -> tuple[BaseModel, None] | tuple[None, ORJSONResponse]:
+) -> tuple[BaseModel, None] | tuple[None, JSONResponse]:
     """Validates the JSON request body against `model_cls` — an all-optional,
     `extra="ignore"` Pydantic model. Returns `(model, None)` on success or
     `(None, error_response)` on a type/shape mismatch; callers should
@@ -68,7 +68,7 @@ async def _parse_body(
     # breaks /oauth/authorize for that client). Reject it up front.
     for field in model.model_fields_set:
         if getattr(model, field) is None:
-            return None, ORJSONResponse(
+            return None, JSONResponse(
                 {"error": "invalid_request", "error_description": f"{field} must not be null"},
                 status_code=400,
             )

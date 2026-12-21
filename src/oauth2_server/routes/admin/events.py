@@ -11,7 +11,7 @@ as a router-level dependency.
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server.storage.paging import ListQuery, page_envelope
 
@@ -21,9 +21,9 @@ router = APIRouter()
 @router.get("/events/recent")
 async def recent_events(
     request: Request, limit: int | None = None, offset: int = 0
-) -> ORJSONResponse:
+) -> JSONResponse:
     events = request.app.state.events
     q = ListQuery(limit=limit, offset=offset)
     items, total = events.list(q.effective_limit(), q.offset)
     body = page_envelope(items, total, q.effective_limit(), q.offset)
-    return ORJSONResponse(body)
+    return JSONResponse(body)

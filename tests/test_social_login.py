@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlparse
 import httpx
 import pytest
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 
 from oauth2_server import security
 from oauth2_server.models import User
@@ -297,7 +297,10 @@ async def test_github_no_primary_email_provider_error():
             follow_redirects=False,
         )
         assert resp.status_code == 400
-        assert resp.json() == {"error": "provider_error", "error_description": "No email found"}
+        assert resp.json() == {
+            "error": "provider_error",
+            "error_description": "User info unavailable",
+        }
 
 
 async def test_github_unverified_primary_email_provider_error():
@@ -305,7 +308,7 @@ async def test_github_unverified_primary_email_provider_error():
     provisioned — `session["email"]` can grant admin via
     `OAUTH2_ADMIN_EMAILS` (routes/admin/guard.py), so an unverified email
     is treated the same as no email at all (falls through to the existing
-    "No email found" 400), rather than trusting the provider's `primary`
+    "User info unavailable" 400), rather than trusting the provider's `primary`
     flag alone."""
     async with build_client_app(
         {"github_client_id": "gh-id", "github_client_secret": "gh-secret"}
@@ -337,7 +340,10 @@ async def test_github_unverified_primary_email_provider_error():
             follow_redirects=False,
         )
         assert resp.status_code == 400
-        assert resp.json() == {"error": "provider_error", "error_description": "No email found"}
+        assert resp.json() == {
+            "error": "provider_error",
+            "error_description": "User info unavailable",
+        }
 
         user = await client.storage.get_user_by_username("github:888")
         assert user is None
@@ -419,7 +425,7 @@ async def test_google_unverified_email_provider_error():
         assert resp.status_code == 400
         assert resp.json() == {
             "error": "provider_error",
-            "error_description": "Google email not verified",
+            "error_description": "User info unavailable",
         }
 
         user = await client.storage.get_user_by_username("google:666")
@@ -502,9 +508,9 @@ async def test_callback_safe_return_to_redirect():
     ) as client:
 
         @client.app.get("/__test_set_unsafe_return_to")
-        async def _set_return_to(request: Request) -> ORJSONResponse:
+        async def _set_return_to(request: Request) -> JSONResponse:
             request.session["return_to"] = "https://evil.example.com/steal"
-            return ORJSONResponse({"ok": True})
+            return JSONResponse({"ok": True})
 
         await client.get("/__test_set_unsafe_return_to")
 
@@ -641,8 +647,8 @@ def _microsoft_handler(user_id: str, upn: str):
 
 def _install_session_probe(client) -> None:
     @client.app.get("/__test_session")
-    async def _probe(request: Request) -> ORJSONResponse:  # pragma: no cover - test route
-        return ORJSONResponse(dict(request.session))
+    async def _probe(request: Request) -> JSONResponse:  # pragma: no cover - test route
+        return JSONResponse(dict(request.session))
 
 
 async def _seed_local_user(
@@ -925,7 +931,10 @@ async def test_provider_error_body_is_not_returned():
         resp = await client.get("/auth/callback/google", params={"state": state, "code": "c"})
         assert resp.status_code == 400
         assert "SECRET_PROVIDER_BODY" not in resp.text
-        assert "400" in resp.text
+        assert resp.json() == {
+            "error": "token_exchange_failed",
+            "error_description": "Token exchange failed",
+        }
 
 
 # --- Social callback honours the shared fresh return_to window ---
@@ -937,10 +946,10 @@ async def test_callback_stale_return_to_is_ignored():
     ) as client:
 
         @client.app.get("/__test_set_stale_return_to")
-        async def _set(request: Request) -> ORJSONResponse:
+        async def _set(request: Request) -> JSONResponse:
             request.session["return_to"] = "/admin/api/users"
             request.session["return_to_ts"] = 1
-            return ORJSONResponse({})
+            return JSONResponse({})
 
         await client.get("/__test_set_stale_return_to")
         resp = await _run_callback(client, "google", _google_handler("99", "a@example.com"))

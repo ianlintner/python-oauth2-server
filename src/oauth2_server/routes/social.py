@@ -30,12 +30,13 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import secrets
 import uuid
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import ORJSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from oauth2_server.middleware import check_subject_denylisted
 from oauth2_server.models import User
@@ -67,8 +68,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _error(error: str, description: str, status: int) -> ORJSONResponse:
-    return ORJSONResponse({"error": error, "error_description": description}, status_code=status)
+def _log_field(value: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", value)
+
+
+def _error(error: str, description: str, status: int) -> JSONResponse:
+    return JSONResponse({"error": error, "error_description": description}, status_code=status)
 
 
 async def _subject_denylisted(storage, subjects: tuple[tuple[str, str | None], ...]) -> bool:
@@ -253,10 +258,12 @@ async def social_callback(provider: str, request: Request):
             http_client, rc, code, pkce_verifier if rc.pkce else None
         )
     except ProviderError as exc:
-        # `exc` no longer carries a provider response body — the service
-        # strips it. Its own diagnostic messages are safe to surface.
-        logger.warning("social login token exchange failed for %s: %s", provider, exc)
-        return _error("token_exchange_failed", str(exc), 400)
+        logger.warning(
+            "social login code exchange failed for %s: %s",
+            _log_field(DISPLAY_NAMES[provider]),
+            _log_field(str(exc)),
+        )
+        return _error("token_exchange_failed", "Token exchange failed", 400)
 
     # Circuit breaker guards ONLY the userinfo fetch below — the token
     # exchange above always runs (Rust parity, research doc key_behaviors).
@@ -270,8 +277,12 @@ async def social_callback(provider: str, request: Request):
         userinfo = await fetch_userinfo(http_client, rc, access_token)
     except ProviderError as exc:
         await breaker.record_failure()
-        logger.warning("social login userinfo fetch failed for %s: %s", provider, exc)
-        return _error("provider_error", str(exc), 400)
+        logger.warning(
+            "social login userinfo fetch failed for %s: %s",
+            _log_field(DISPLAY_NAMES[provider]),
+            _log_field(str(exc)),
+        )
+        return _error("provider_error", "User info unavailable", 400)
     await breaker.record_success()
 
     storage = request.app.state.storage

@@ -20,7 +20,7 @@ from datetime import timedelta
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, ORJSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from oauth2_server import clock
 from oauth2_server.csrf import FORM_FIELD, csrf_request_ok, session_csrf_token
@@ -56,7 +56,7 @@ def _normalize_user_code(raw: str) -> str:
 
 
 @router.post("/device_authorization")
-async def device_authorization(request: Request) -> ORJSONResponse:
+async def device_authorization(request: Request) -> JSONResponse:
     form = dict(await request.form())
     storage = request.app.state.storage
     config = request.app.state.config
@@ -94,7 +94,7 @@ async def device_authorization(request: Request) -> ORJSONResponse:
 
     base = config.issuer.rstrip("/")
     verification_uri = f"{base}/oauth/device/verify"
-    response = ORJSONResponse(
+    response = JSONResponse(
         {
             "device_code": device.device_code,
             "user_code": device.user_code,
@@ -231,22 +231,22 @@ async def device_verify(request: Request) -> Response:
         return rejection
     session_user = await load_session_user(request)
     if session_user is None:
-        return ORJSONResponse({"error": "login_required"}, status_code=401)
+        return JSONResponse({"error": "login_required"}, status_code=401)
     user_id = session_user.id
 
     form = dict(await request.form())
     if not csrf_request_ok(request, form.get(FORM_FIELD), request.app.state.config.issuer):
-        return ORJSONResponse({"error": "invalid_request"}, status_code=403)
+        return JSONResponse({"error": "invalid_request"}, status_code=403)
 
     raw_user_code = form.get("user_code")
     action = form.get("action")
     if not raw_user_code:
-        return ORJSONResponse({"error": "invalid_user_code"}, status_code=400)
+        return JSONResponse({"error": "invalid_user_code"}, status_code=400)
 
     user_code = _normalize_user_code(raw_user_code)
     storage = request.app.state.storage
     device = await _pending_device(storage, user_code)
-    invalid = ORJSONResponse({"error": "invalid_user_code"}, status_code=400)
+    invalid = JSONResponse({"error": "invalid_user_code"}, status_code=400)
     if device is None:
         return invalid
 
@@ -261,10 +261,10 @@ async def device_verify(request: Request) -> Response:
             return invalid
         if await storage.approve_device_authorization(user_code, user_id) != 1:
             return invalid
-        return ORJSONResponse({"status": "approved"})
+        return JSONResponse({"status": "approved"})
     if action == "deny":
         if await storage.deny_device_authorization(user_code, user_id) != 1:
             return invalid
-        return ORJSONResponse({"status": "denied"})
+        return JSONResponse({"status": "denied"})
 
-    return ORJSONResponse({"error": "invalid_request"}, status_code=400)
+    return JSONResponse({"error": "invalid_request"}, status_code=400)
