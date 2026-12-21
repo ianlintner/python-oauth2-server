@@ -1111,13 +1111,17 @@ verified digest reference in [Container deployment](#container-deployment).
    `uv run python scripts/release/bump_version.py X.Y.Z`, `uv lock --check`
    and `bash scripts/gate.sh`. Review the matching package versions, lockfile
    and versioned changelog section. Merge through normal review and CI.
-3. **Wait for both push workflows** on the exact merged SHA. Both rehearsal
-   and live gates require `main` ancestry, matching versions and the newest
-   successful `ci.yml` (`gate`, `db-tests`, `conformance`, `container-smoke`)
-   and `security.yml` (`gitleaks`, `pip-audit`) runs. PR checks alone do not count.
+3. **Wait for both push workflows** on the exact merged SHA. Rehearsal and live
+   releases require `main` ancestry and matching versions. The latest `main`
+   push run of each workflow must pass: `ci.yml` (`gate`, `db-tests`,
+   `conformance`, `container-smoke`) and `security.yml` (`gitleaks`, `pip-audit`).
+   Only checks from those runs count, even if other jobs share their names.
 4. **Owner only:** configure and verify the GitHub `release` environment's
    required reviewers and tag restrictions before publishing. Protect `v*`
-   tag creation and prevent changes. Only after separate release approval,
+   tag creation and prevent changes. Check for a draft Release for the tag
+   before pushing. `verify` and `publish` have read-only access to repository
+   contents, so only `release` can reliably detect drafts, after the image
+   has been pushed. Only after separate release approval,
    the owner creates and pushes `v<version>` at that SHA. This is the live
    trigger. The workflow requires that tag to resolve to the verified commit,
    a matching changelog section and no existing Release. It never creates a tag.

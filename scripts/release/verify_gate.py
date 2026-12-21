@@ -132,27 +132,27 @@ def _check_checks(check_runs: dict, sha: str, ci: int, security: int) -> None:
     runs = check_runs.get("check_runs")
     if not isinstance(runs, list):
         raise VerifyError("check-runs payload has no check_runs list")
-    # Select the newest attempt for each name FIRST (a re-run can be queued
-    # or in progress), then require that attempt to be completed and
-    # successful. A stale success must never authorize a release while a
-    # newer attempt is still running.
-    relevant = [run for run in runs if isinstance(run, dict) and run.get("head_sha") == sha]
+    # Scheduled scans, manual runs and SARIF uploads can reuse push job names.
+    # Rank attempts only within the trusted suite, before checking success.
     latest: dict[str, dict] = {}
-    for run in relevant:
-        name = run.get("name")
-        if not isinstance(name, str):
+    for run in runs:
+        if not isinstance(run, dict) or run.get("head_sha") != sha:
             continue
+        name = run.get("name")
+        if name not in REQUIRED_CHECKS:
+            continue
+        suite = run.get("check_suite")
+        suite_id = suite.get("id") if isinstance(suite, dict) else None
+        expected = security if name in SECURITY_CHECKS else ci
+        if type(suite_id) is not int or suite_id != expected:
+            continue
+        # Queued reruns can lack both timestamps; never rank them below an old success.
+        if run.get("status") != "completed":
+            raise VerifyError(f"required check {name} is not completed on the exact release SHA")
         previous = latest.get(name)
         if previous is None or _run_order(run) >= _run_order(previous):
             latest[name] = run
-    passing = {
-        name
-        for name, run in latest.items()
-        if run.get("status") == "completed"
-        and run.get("conclusion") == "success"
-        and isinstance(run.get("check_suite"), dict)
-        and run["check_suite"].get("id") == (security if name in SECURITY_CHECKS else ci)
-    }
+    passing = {name for name, run in latest.items() if run.get("conclusion") == "success"}
     missing = [name for name in REQUIRED_CHECKS if name not in passing]
     if missing:
         raise VerifyError(

@@ -102,6 +102,6 @@ def test_smoked_distributions_and_attested_assets():
     assert inputs("build-wheel", "actions/upload-artifact")["path"] == "dist/"
     assert inputs("release", "actions/attest-build-provenance")["subject-path"] == "dist/*"
     run = script("release")
-    assert "sha256sum *.whl *.tar.gz *.spdx.json > SHA256SUMS.txt" in run
+    assert "sha256sum -- *.whl *.tar.gz *.spdx.json > SHA256SUMS.txt" in run
     assert 'gh release create "$TAG" --verify-tag' in run and "dist/*" in run
     assert "--prerelease --latest=false" in run

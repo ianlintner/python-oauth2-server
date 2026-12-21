@@ -169,18 +169,40 @@ def test_success_on_other_sha_does_not_count(gate, files):
         verify(gate, files, runs=runs)
 
 
+@pytest.mark.parametrize("name", REQUIRED_CHECKS)
+def test_newer_success_in_another_suite_cannot_shadow_push(gate, files, name):
+    runs = check_runs()
+    push = next(run for run in runs["check_runs"] if run["name"] == name)
+    runs["check_runs"].append(
+        dict(
+            push,
+            id=999,
+            check_suite={"id": 3},
+            started_at="2026-12-11T06:00:00Z",
+            completed_at="2026-12-11T06:01:00Z",
+        )
+    )
+    assert verify(gate, files, runs=runs).sha == SHA
+    push["conclusion"] = "failure"
+    with pytest.raises(gate.VerifyError, match=name):
+        verify(gate, files, runs=runs)
+
+
+@pytest.mark.parametrize("suite_id", [True, 1.0])
+def test_check_suite_id_must_be_an_integer(gate, files, suite_id):
+    runs = check_runs()
+    runs["check_runs"][0]["check_suite"] = {"id": suite_id}
+    with pytest.raises(gate.VerifyError, match="gate"):
+        verify(gate, files, runs=runs)
+
+
 def test_success_then_later_failure_on_same_sha_fails(gate, files):
     """A stale success must never authorize a release after a re-run fails."""
     runs = check_runs(names_success=REQUIRED_CHECKS)
     runs["check_runs"].append(
-        {
-            "name": "gate",
-            "status": "completed",
-            "conclusion": "failure",
-            "head_sha": SHA,
-            "id": 999,
-            "completed_at": "2026-12-11T06:00:00Z",
-        }
+        dict(
+            runs["check_runs"][0], conclusion="failure", id=999, completed_at="2026-12-11T06:00:00Z"
+        )
     )
     with pytest.raises(gate.VerifyError, match="gate"):
         verify(gate, files, runs=runs)
@@ -190,24 +212,18 @@ def test_latest_run_per_name_wins(gate, files):
     """A later green re-run clears an earlier failure on the same SHA."""
     runs = check_runs(names_success=REQUIRED_CHECKS)
     runs["check_runs"].append(
-        {
-            "name": "gate",
-            "status": "completed",
-            "conclusion": "failure",
-            "head_sha": SHA,
-            "id": 10,
-            "completed_at": "2026-12-11T04:00:00Z",
-        }
+        dict(
+            runs["check_runs"][0], conclusion="failure", id=10, completed_at="2026-12-11T04:00:00Z"
+        )
     )
     ctx = verify(gate, files, runs=runs)
     assert ctx.tag == "v0.1.0"
 
 
 def test_pending_check_fails(gate, files):
-    runs = check_runs(names_success=("gate", "db-tests"))
-    runs["check_runs"].append(
-        {"name": "conformance", "status": "in_progress", "conclusion": None, "head_sha": SHA}
-    )
+    runs = check_runs()
+    pending = next(run for run in runs["check_runs"] if run["name"] == "conformance")
+    pending.update(status="in_progress", conclusion=None, completed_at=None)
     with pytest.raises(gate.VerifyError, match="conformance"):
         verify(gate, files, runs=runs)
 

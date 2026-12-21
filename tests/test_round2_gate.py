@@ -74,18 +74,22 @@ def _trusted_run():
     }
 
 
-def test_unfinished_latest_attempt_blocks_even_with_older_success():
+@pytest.mark.parametrize(
+    ("status", "started"), [("queued", None), ("in_progress", "2026-12-11T07:00:00Z")]
+)
+def test_unfinished_latest_attempt_blocks_even_with_older_success(status, started):
     """Round 2: newest attempt must be selected before filtering by status."""
     runs = _runs()
     runs["check_runs"].append(
         {
             "name": "gate",
-            "status": "in_progress",
+            "check_suite": {"id": 1},
+            "status": status,
             "conclusion": None,
             "head_sha": SHA,
             "id": 999,
             "completed_at": None,
-            "started_at": "2026-12-11T07:00:00Z",
+            "started_at": started,
         }
     )
     with pytest.raises(verify_gate.VerifyError, match="gate"):
