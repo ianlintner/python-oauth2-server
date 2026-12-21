@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 
-def select(runs: list[dict], sha: str) -> dict | None:
+def select(runs: list[dict], sha: str, workflow: str | None = None) -> dict | None:
     """Return the newest trusted run for ``sha``, or None."""
     trusted = [
         run
@@ -25,8 +25,7 @@ def select(runs: list[dict], sha: str) -> dict | None:
         and run.get("head_sha") == sha
         and run.get("event") == "push"
         and run.get("head_branch") == "main"
-        and run.get("status") == "completed"
-        and run.get("conclusion") == "success"
+        and (workflow is None or run.get("path") == f".github/workflows/{workflow}")
     ]
     if not trusted:
         return None
@@ -41,7 +40,10 @@ def select(runs: list[dict], sha: str) -> dict | None:
             run_id = 0
         return created, run_id
 
-    return max(trusted, key=order)
+    newest = max(trusted, key=order)
+    if newest.get("status") != "completed" or newest.get("conclusion") != "success":
+        return None
+    return newest
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("source", help="NDJSON file: one workflow-run object per line")
     parser.add_argument("sha", help="exact 40-char release SHA")
     parser.add_argument("destination", help="output JSON file with a workflow_runs list")
+    parser.add_argument("--workflow", choices=("ci.yml", "security.yml"))
     args = parser.parse_args(argv)
     runs: list[dict] = []
     for number, line in enumerate(Path(args.source).read_text().splitlines(), 1):
@@ -64,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: line {number} is not a JSON object", file=sys.stderr)
             return 1
         runs.append(entry)
-    selected = select(runs, args.sha)
+    selected = select(runs, args.sha, args.workflow)
     if selected is None:
         print(
             f"error: no successful push CI run on main at SHA {args.sha}",

@@ -25,7 +25,30 @@ and `docs/plans/` for the full feature and divergence detail.
 - Black-box conformance runner integration pinned by contract SHA; see
   `conformance.yaml` and `conformance/`.
 - Production OCI image published from `main` to
-  `ghcr.io/ianlintner/python-oauth2-server:latest` with immutable `sha-` tags.
+  `ghcr.io/ianlintner/python-oauth2-server:latest` with short `sha-` tags.
+- Owner-tagged release workflow: amd64/arm64 images, wheel and source archive,
+  SPDX inventories, SHA256SUMS and build provenance. Manual runs only rehearse.
+- `oauth2-migrate` status/apply commands, packaged SQL migrations, explicit
+  baseline adoption for verified SQL schemas, and migration checksum checks.
+
+### Protocol changes (R-10 / R-11)
+
+- Accept multiple validated `resource` form parameters on supported token
+  grants and return multiple audiences. Advertise `resource_metadata` on
+  UserInfo authentication challenges. Unauthenticated JWT introspection
+  requests return HTTP 400. Exercise mTLS on a conformance-only loopback listener.
+- Reject missing `response_type`, mixed client authentication methods and
+  cross-client revocation (HTTP 400). Add `resource` and `hardening` to the
+  stable conformance profiles checked by CI.
+
+### Upgrade notes
+
+- Back up the database and test on a copy before stopping writers. Check
+  `oauth2-migrate status --json` before applying changes. Do not assume a
+  shared schema or automatically baseline a legacy installation.
+- V27 requires existing users to sign in again. After migration through V28,
+  check for legacy credentials and complete the [offline cutover](docs/credential-cutover.md)
+  before starting the new server. Roll back using the backup and prior binary.
 
 ### Security
 
