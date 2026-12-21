@@ -1,428 +1,335 @@
 name: Release
-
-# Phase 2 of the two-phase, PR-gated release flow. Publishes ONLY from a
-# commit that already passed the required PR checks on merged main:
-#
-#   verify  -> all D4 gates fail closed (version sync, tag/release absent,
-#              required check-runs SUCCESS on the exact SHA, CHANGELOG entry)
-#   publish -> build Dockerfile at the verified SHA, push versioned + sha-
-#              tags to GHCR (never `latest`: main CI owns that tag), read the
-#              pushed digest back via `docker buildx imagetools inspect`
-#   release -> render notes with the real digest and create the tag + GitHub
-#              Release via `gh release create --target <verified SHA>`
-#
-# This workflow NEVER writes to a branch. No step below pushes or commits
-# to any ref; only the image registry and the Release/tag are written.
-
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version, X.Y.Z[rcN|aN|bN] (leading v accepted)"
-        required: true
-        type: string
-      sha:
-        description: "Optional 40-char source SHA (default: main HEAD; must be an ancestor of main)"
-        required: false
-        type: string
-        default: ""
 
-permissions:
-  contents: read
-
+permissions: {contents: read}
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   verify:
-    name: Verify release gates
-    # workflow_dispatch offers a ref picker; only the trusted default branch's
-    # workflow definition may publish. Required checks below report on push to
-    # main, so dispatching from a feature ref could never satisfy them anyway.
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.actor == github.repository_owner &&
+       github.event.created && !github.event.deleted)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
+      actions: read
+      checks: read
       contents: read
-      packages: read
     outputs:
       version: ${{ steps.gate.outputs.version }}
       tag: ${{ steps.gate.outputs.tag }}
-      sha: ${{ steps.source.outputs.sha }}
       prerelease: ${{ steps.gate.outputs.prerelease }}
-
+      dry_run: ${{ steps.gate.outputs.dry_run }}
     steps:
-      - name: Check out repository
+      - &source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Resolve and validate source SHA
-        id: source
+      - name: Collect push evidence for the exact main commit
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha="$INPUT_SHA"
-          if [ -z "$sha" ]; then
-            sha="$(git rev-parse origin/main)"
-          fi
-          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::sha must be 40 lowercase hex characters, got '$sha'" >&2
-            exit 1
-          fi
-          # The explicit SHA must already be reachable from main; a release
-          # never publishes an unmerged or rewritten commit.
-          if ! git merge-base --is-ancestor "$sha" origin/main; then
-            echo "::error::SHA $sha is not an ancestor of origin/main" >&2
-            exit 1
-          fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Source SHA: $sha" >> "$GITHUB_STEP_SUMMARY"
-
-      # NOTE: we deliberately do NOT `actions/checkout` the release SHA.
-      # A workflow_dispatch `sha` input is attacker-controlled input to
-      # CodeQL; checking out an arbitrary ref into a job with a write-capable
-      # token is flagged as untrusted-code checkout. Instead we stay on the
-      # trusted default branch and read files at the verified SHA with
-      # `git show`, after `git merge-base --is-ancestor` proved that SHA is on
-      # main's reachable history (not only first-parent): an ancestor may be
-      # an intermediate PR-branch commit. Such a commit must still carry the
-      # successful required push checks, which the gate below verifies.
-
-      - name: Extract release files at the exact SHA
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          for workflow in ci.yml security.yml; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=100" |
+              jq -c '.workflow_runs[]' > runs.ndjson
+            python3 scripts/release/select_ci_run.py runs.ndjson "$GITHUB_SHA" "$workflow.json" --workflow "$workflow"
+          done
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100&filter=all" |
+            jq -c '.check_runs[]' > checks.ndjson
+          python3 scripts/release/collect_check_runs.py checks.ndjson checks.json
+      - &existing-tag
+        name: Require the tag at this commit and no visible release
+        if: github.event_name == 'push'
         env:
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Fail closed if any required file does not exist at that commit.
-          git cat-file -e "$SOURCE_SHA:pyproject.toml"
-          git cat-file -e "$SOURCE_SHA:src/oauth2_server/__init__.py"
-          git cat-file -e "$SOURCE_SHA:CHANGELOG.md"
-          git show "$SOURCE_SHA:pyproject.toml" > verified-pyproject.toml
-          git show "$SOURCE_SHA:src/oauth2_server/__init__.py" > verified-init.py
-          git show "$SOURCE_SHA:CHANGELOG.md" > verified-CHANGELOG.md
-          # verify_gate.py reads these three names from --repo-root.
-          mkdir -p verified-tree/src/oauth2_server
-          cp verified-pyproject.toml verified-tree/pyproject.toml
-          cp verified-init.py verified-tree/src/oauth2_server/__init__.py
-          cp verified-CHANGELOG.md verified-tree/CHANGELOG.md
-
-      - name: Collect check runs and trusted CI workflow runs
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHA: ${{ steps.source.outputs.sha }}
+          # Never interpolate a tag into shell source. Only fetch a version-shaped ref.
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+((rc|a|b)[0-9]+)?$ ]]
+          git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME"
+          peeled=$(git rev-parse 'FETCH_HEAD^{commit}')
+          [[ "$peeled" == "$GITHUB_SHA" ]]
+          printf '%s\n' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/tags.txt"
+          # Require a successful list, not a failed lookup interpreted as absence.
+          # Only the release job has contents: write to check drafts, after the image push.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/pages.json"
+          jq -e --arg tag "$GITHUB_REF_NAME" 'length > 0 and all(.[]; type == "array") and
+            all(.[][]; (.tag_name | type == "string") and .tag_name != $tag)' "$RUNNER_TEMP/pages.json"
+          jq -r '.[][].tag_name' "$RUNNER_TEMP/pages.json" > "$RUNNER_TEMP/releases.txt"
+      - name: Read rehearsal version from the checked-out package
+        if: github.event_name == 'workflow_dispatch'
+        shell: python
+        run: |
+          import tomllib, pathlib
+          pathlib.Path('version.txt').write_text(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])
+      - id: gate
         run: |
           set -euo pipefail
-          # `--jq '.check_runs[]'` turns each page into NDJSON, so the
-          # collector never has to guess where concatenated JSON pages end.
-          gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" \
-            --jq '.check_runs[]' > check-runs.ndjson
-          python3 scripts/release/collect_check_runs.py check-runs.ndjson check-runs.json
-          # Check-run objects do not record the workflow event/branch. Bind
-          # the evidence to a green CI workflow run from a PUSH on main at
-          # this exact SHA (never a pull_request or side-branch run).
-          gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?per_page=100" \
-            --jq '.workflow_runs[]' > ci-runs.ndjson
-          python3 scripts/release/select_ci_run.py ci-runs.ndjson "$SHA" trusted-run.json
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              version=$(<version.txt)
+              mode=(--dry-run) ;;
+            push)
+              version=$GITHUB_REF_NAME
+              mode=(--tag-mode existing --tag-sha "$(git rev-parse 'FETCH_HEAD^{commit}')"
+                    --tags-file "$RUNNER_TEMP/tags.txt" --releases-file "$RUNNER_TEMP/releases.txt") ;;
+            *) exit 1 ;;
+          esac
+          python3 scripts/release/verify_gate.py --repo-root . --version "$version" \
+            --sha "$GITHUB_SHA" --ancestor true --check-runs checks.json \
+            --workflow-runs ci.yml.json --security-workflow-runs security.yml.json \
+            --github-output "$GITHUB_OUTPUT" --notes-file notes.md "${mode[@]}"
 
-      - name: Collect existing tags and releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  build-wheel-dry-run:
+    needs: [verify]
+    if: needs.verify.outputs.dry_run == 'true'
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - *source
+      - &uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - &distributions
+        name: Build sdist and wheel from it; exercise installed sdist
         run: |
           set -euo pipefail
-          git ls-remote --tags --refs origin > remote-tags.txt
-          # Keep only bare tag names, stripped of refs/tags/ and ^{} suffixes.
-          awk '{sub(/^refs\/tags\//, "", $2); print $2}' remote-tags.txt > tags.txt
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
-            --json tagName --jq '.[].tagName' > releases.txt
-
-      - name: Apply fail-closed release gate
-        id: gate
-        # All untrusted input reaches the script via env, never via a
-        # `${{ ... }}` expression inside `run:` (zizmor/Semgrep safe).
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          uv build
+          uv venv --python 3.12 "$RUNNER_TEMP/sdist"
+          uv pip install --python "$RUNNER_TEMP/sdist/bin/python" dist/*.tar.gz
+          "$RUNNER_TEMP/sdist/bin/oauth2-migrate" apply --json
+      - &smoke
+        name: Validate packaged migrations and boot installed wheel outside checkout
+        shell: python
         run: |
-          set -euo pipefail
-          python3 scripts/release/verify_gate.py \
-            --repo-root verified-tree \
-            --version "$INPUT_VERSION" \
-            --sha "$SOURCE_SHA" \
-            --check-runs check-runs.json \
-            --workflow-runs trusted-run.json \
-            --tags-file tags.txt \
-            --releases-file releases.txt \
-            --ancestor true \
-            --github-output "$GITHUB_OUTPUT" \
-            --notes-file gate-notes.md
-          {
-            echo "### Release gate passed"
-            echo
-            echo "- Requested version: $INPUT_VERSION"
-            echo "- Source SHA: $SOURCE_SHA"
-            echo "- Required checks: gate, db-tests, conformance (newest attempt must pass on exact SHA)"
-            echo "- CI evidence: green push run on main at the exact SHA"
-          } >> "$GITHUB_STEP_SUMMARY"
+          import os, secrets, sys
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from scripts.container_smoke import smoke_wheel
+          wheel, = Path('dist').glob('*.whl')
+          smoke_wheel(wheel.resolve(), dict(os.environ, OAUTH2_JWT_SECRET=secrets.token_hex(32),
+                                           OAUTH2_DATABASE_URL='sqlite+aiosqlite://'))
+      - &packages
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: ${{ runner.temp }}/sdist
+          format: spdx-json
+          output-file: dist/packages.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+      - &validate-packages
+        run: jq -e '.spdxVersion and (.packages | length > 0)' dist/packages.spdx.json
 
-      - name: Set up Docker Buildx for registry inspection
+  publish-dry-run:
+    needs: [verify]
+    if: needs.verify.outputs.dry_run == 'true'
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - *source
+      - &qemu
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+          cache-image: false
+      - &buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Refuse to overwrite an existing versioned image tag (inspect)
-        env:
-          VERSION: ${{ steps.gate.outputs.version }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          cache-binary: false
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
+          sbom: true
+          provenance: mode=max
+          labels: &labels |
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Check local OCI platform manifests and unsigned SPDX/SLSA predicates
+        shell: python
         run: |
-          set -euo pipefail
-          # Image tags are immutable once published. A retry after a partial
-          # failure must not silently replace :X.Y.Z with a different digest.
-          echo "$GH_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          inspect_out=inspect-version-absent.txt
-          if docker buildx imagetools inspect \
-              "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}" >"$inspect_out" 2>&1; then
-            cat "$inspect_out"
-            echo "::error::image tag :${VERSION} already exists; refusing to overwrite" >&2
-            exit 1
-          fi
-          # A failed inspection is NOT proof of absence: a timeout or auth
-          # error must not let a retry overwrite an existing image. Only a
-          # confirmed manifest-not-found response permits publication.
-          python3 scripts/release/confirm_absent.py "$inspect_out"
-          echo "Versioned image tag :${VERSION} is confirmed absent; safe to publish." >> "$GITHUB_STEP_SUMMARY"
+          import json, os, tarfile
+          from pathlib import Path
+          with tarfile.open(Path(os.environ['RUNNER_TEMP']) / 'image.tar') as archive:
+              def blob(desc):
+                  return json.load(archive.extractfile('blobs/' + desc['digest'].replace(':', '/')))
+              manifests = json.load(archive.extractfile('index.json'))['manifests']
+              if len(manifests) == 1:
+                  manifests = blob(manifests[0])['manifests']
+              for arch in ('amd64', 'arm64'):
+                  image, = [m for m in manifests if m.get('platform', {}).get('os') == 'linux'
+                            and m['platform']['architecture'] == arch]
+                  att, = [m for m in manifests if m.get('annotations', {}).get('vnd.docker.reference.digest') == image['digest']]
+                  predicates = [blob(layer)['predicateType'] for layer in blob(att)['layers']]
+                  for prefix in ('https://spdx.dev/Document', 'https://slsa.dev/provenance/'):
+                      if not any(p.startswith(prefix) for p in predicates):
+                          raise SystemExit(f'Missing {prefix} for {arch}')
+
+  build-wheel:
+    needs: [verify]
+    if: needs.verify.outputs.dry_run != 'true' && needs.verify.outputs.dry_run == 'false' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    steps:
+      - *source
+      - *uv
+      - *distributions
+      - *smoke
+      - *packages
+      - *validate-packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
 
   publish:
-    name: Build and publish versioned image
-    needs: [verify]
+    needs: [verify, build-wheel]
+    if: needs.verify.outputs.dry_run != 'true' && needs.verify.outputs.dry_run == 'false' && github.event_name == 'push'
+    environment: release
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     env:
       VERSION: ${{ needs.verify.outputs.version }}
-      SHA: ${{ needs.verify.outputs.sha }}
-
     steps:
-      - name: Check out trusted default branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Materialize the verified source tree
-        env:
-          SHA: ${{ needs.verify.outputs.sha }}
-        run: |
-          set -euo pipefail
-          # Build from a tree extracted from the already-verified SHA, not
-          # from an arbitrary checkout ref (CodeQL untrusted-checkout 202).
-          git cat-file -e "$SHA^{commit}"
-          mkdir -p release-src
-          git archive "$SHA" | tar -x -C release-src
-          test -f release-src/Dockerfile
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - *source
+      - *qemu
+      - *buildx
+      - *existing-tag
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build and push versioned image
-        id: push
+          password: ${{ github.token }}
+      - name: Refuse to replace a published version or proceed on registry errors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$GITHUB_REPOSITORY:pull" | jq -er '.token')
+          echo "::add-mask::$token"
+          status=$(curl -sS -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            -o "$RUNNER_TEMP/manifest.json" -w '%{http_code}' "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/$VERSION")
+          [[ $status == 404 ]]
+          jq -e '.errors[0].code == "MANIFEST_UNKNOWN"' "$RUNNER_TEMP/manifest.json"
+      - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: release-src
+          context: .
+          platforms: linux/amd64,linux/arm64
           push: true
-          # `latest` is intentionally absent: main CI owns it.
           tags: |
-            ghcr.io/${{ github.repository }}:${{ env.VERSION }}
-            ghcr.io/${{ github.repository }}:sha-${{ env.SHA }}
-          labels: |
-            org.opencontainers.image.title=python-oauth2-server
-            org.opencontainers.image.version=${{ env.VERSION }}
-            org.opencontainers.image.revision=${{ env.SHA }}
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.licenses=MIT
-          # No `type=gha` cache keys at all: a release build must not read
-          # from a cache shared with untrusted runs (CodeQL 200/201). Fresh
-          # build from the verified SHA only.
-
-      - name: Read the pushed digest back from the registry
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: *labels
+          sbom: true
+          provenance: mode=max
+      - name: Verify both bare tags and extract SPDX for each platform by digest
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::build-push-action returned an unexpected digest: '$DIGEST'" >&2
-            exit 1
-          fi
-          # Inspect the BARE tags: `tag@digest` is resolved by digest, so it
-          # would prove nothing about where each tag actually points.
-          docker buildx imagetools inspect \
-            "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}" > inspect-version.txt
-          docker buildx imagetools inspect \
-            "ghcr.io/${GITHUB_REPOSITORY}:sha-${SHA}" > inspect-sha.txt
-          # The resolver prints the top-level manifest digest: require the
-          # exact pushed digest on both tags before creating the Release.
-          python3 scripts/release/check_tag_digests.py \
-            inspect-version.txt inspect-sha.txt "$DIGEST"
-          echo "Pushed and verified digest: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$IMAGE:$VERSION" > version.txt
+          docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" > sha.txt
+          python3 scripts/release/check_tag_digests.py version.txt sha.txt "$DIGEST"
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .SBOM}}' > sboms.json
+          for arch in amd64 arm64; do
+            jq -e --arg p "linux/$arch" '(.[$p] // .[$p + "/v8"]).SPDX | select(.spdxVersion and (.packages | length > 0))' \
+              sboms.json > "image-$arch.spdx.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-sboms
+          path: image-*.spdx.json
+          if-no-files-found: error
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
   release:
-    name: Create tag and GitHub Release
-    needs: [verify, publish]
+    needs: [verify, build-wheel, publish]
+    if: needs.verify.outputs.dry_run != 'true' && needs.verify.outputs.dry_run == 'false' && github.event_name == 'push'
+    environment: release
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
-      VERSION: ${{ needs.verify.outputs.version }}
       TAG: ${{ needs.verify.outputs.tag }}
-      SHA: ${{ needs.verify.outputs.sha }}
+      VERSION: ${{ needs.verify.outputs.version }}
       DIGEST: ${{ needs.publish.outputs.digest }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
+      PRERELEASE: ${{ needs.verify.outputs.prerelease }}
     steps:
-      - name: Check out trusted default branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Extract CHANGELOG at the verified SHA
-        env:
-          SOURCE_SHA: ${{ needs.verify.outputs.sha }}
+          name: distributions
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-sboms
+          path: dist
+      - name: Check the complete asset set and render notes
         run: |
           set -euo pipefail
-          git cat-file -e "$SOURCE_SHA:CHANGELOG.md"
-          mkdir -p verified-tree
-          git show "$SOURCE_SHA:CHANGELOG.md" > verified-tree/CHANGELOG.md
-
-      - name: Re-check tag and release are still absent
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          python3 scripts/release/verify_gate.py --render-notes-only --repo-root . --version "$VERSION" \
+            --sha "$GITHUB_SHA" --ancestor true --digest "$DIGEST" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --github-output "$GITHUB_OUTPUT" --notes-file notes.md
+          cd dist
+          for file in packages.spdx.json image-{amd64,arm64}.spdx.json; do test -s "$file"; done
+          files=(*)
+          [[ ${#files[@]} == 5 ]]
+          sha256sum -- *.whl *.tar.gz *.spdx.json > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - *existing-tag
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Publish against the existing owner tag and verify readback
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # `ls-remote --exit-code` returns 2 when the ref is absent, 0 when
-          # present; any other status (network/auth failure) fails closed.
-          set +e
-          git ls-remote --exit-code --tags origin "refs/tags/${TAG}" > tag-check.txt 2>&1
-          tag_status=$?
-          set -e
-          if [ "$tag_status" -eq 0 ]; then
-            echo "::error::tag $TAG appeared during publishing; refusing to overwrite" >&2
-            exit 1
-          fi
-          if [ "$tag_status" -ne 2 ]; then
-            echo "::error::tag lookup failed with status $tag_status; refusing to publish" >&2
-            cat tag-check.txt >&2
-            exit 1
-          fi
-          # Distinguish "release absent" (404) from lookup errors.
-          set +e
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > release-check.json 2> release-check.err
-          release_status=$?
-          set -e
-          if [ "$release_status" -eq 0 ]; then
-            echo "::error::release $TAG appeared during publishing; refusing to overwrite" >&2
-            exit 1
-          fi
-          if ! grep -q 'release not found' release-check.err; then
-            echo "::error::release lookup failed with status $release_status" >&2
-            cat release-check.err >&2
-            exit 1
-          fi
-
-      - name: Render release notes with the pushed digest
-        env:
-          VERSION: ${{ needs.verify.outputs.version }}
-          SHA: ${{ needs.verify.outputs.sha }}
-          DIGEST: ${{ needs.publish.outputs.digest }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          # The full D4 gate ran in `verify`; this only re-renders notes with
-          # the digest actually read back from the registry by `publish`.
-          python3 scripts/release/verify_gate.py \
-            --repo-root verified-tree \
-            --version "$VERSION" \
-            --sha "$SHA" \
-            --ancestor true \
-            --render-notes-only \
-            --digest "$DIGEST" \
-            --run-url "$RUN_URL" \
-            --github-output "$GITHUB_OUTPUT" \
-            --notes-file release-notes.md
-
-      - name: Create the GitHub Release (and its tag)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
-        run: |
-          set -euo pipefail
-          args=()
-          if [[ "$PRERELEASE" == "true" ]]; then
-            # An rc/alpha/beta must never become the repo's "Latest" release.
-            args+=(--prerelease --latest=false)
-          fi
-          gh release create "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$SHA" \
-            --title "$TAG" \
-            --notes-file release-notes.md \
-            "${args[@]}"
-
-      - name: Read back tag and release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --json tagName,url,targetCommitish,isDraft,isPrerelease > release-view.json
-          git ls-remote --tags origin "refs/tags/${TAG}" > tag-ref.txt
-          # `git ls-remote` prints "<sha>\trefs/tags/<tag>" for a lightweight
-          # tag; compare it to the verified source SHA (annotated tags use
-          # the dereferenced ^{} line).
-          expected_ref="refs/tags/${TAG}"
-          actual_sha="$(awk -v ref="$expected_ref" '$2 == ref {print $1}' tag-ref.txt)"
-          if [ -z "$actual_sha" ]; then
-            actual_sha="$(awk -v ref="${expected_ref}^{}" '$2 == ref {print $1}' tag-ref.txt)"
-          fi
-          if [ "$actual_sha" != "$SHA" ]; then
-            echo "::error::tag $TAG points to '$actual_sha', expected '$SHA'" >&2
-            exit 1
-          fi
-          target="$(jq -r '.targetCommitish' release-view.json)"
-          if [ "$target" != "$SHA" ]; then
-            echo "::error::release target '$target' does not match '$SHA'" >&2
-            exit 1
-          fi
-          {
-            echo "### Published $TAG"
-            echo
-            echo "- Source SHA: \`$SHA\` (tag and Release target verified)"
-            echo "- Image digest: \`$DIGEST\`"
-            echo '- Release:'
-            echo '```json'
-            cat release-view.json
-            echo '```'
-            echo '- Tag ref:'
-            echo '```'
-            cat tag-ref.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          [[ $TAG == "$GITHUB_REF_NAME" ]]
+          flags=()
+          if [[ $PRERELEASE == true ]]; then flags=(--prerelease --latest=false); else [[ $PRERELEASE == false ]]; fi
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${flags[@]}" dist/*
+          git fetch --no-tags origin "refs/tags/$TAG"
+          [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]]
+          gh release view "$TAG" --json tagName,isDraft,isPrerelease,assets,url > published.json
+          jq -e --arg tag "$TAG" --argjson pre "$PRERELEASE" \
+            '.tagName == $tag and (.isDraft | not) and .isPrerelease == $pre and (.assets | length == 6)' published.json
+          jq -r '.url, .assets[].name' published.json >> "$GITHUB_STEP_SUMMARY"

@@ -2,7 +2,7 @@
 
 Python port of [rust-oauth2-server](https://github.com/ianlintner/rust-oauth2-server) — an OAuth2/OIDC authorization server.
 
-- Same DB schema: `migrations/sql/` is vendored verbatim from the Rust repo (source of truth); both servers can share one Postgres.
+- SQL migrations ship inside the Python package. Do not assume a shared schema or automatic adoption of an existing database; see [Database upgrades](#database-upgrades).
 - RFC compliance tests ported 1:1 from the Rust suite act as the spec.
 - Stack: FastAPI, uvicorn+uvloop, Pydantic v2, SQLAlchemy async (raw SQL), PyJWT, argon2-cffi, `cryptography` (RS256/JWKS). Requires Python 3.12+.
 
@@ -10,7 +10,7 @@ This server is the one behind production: `https://roauth2.cat-herding.net` runs
 
 ## Container deployment
 
-`Dockerfile` builds a production OCI image for Azure Container Apps and other OCI runtimes. It runs as an unprivileged user and starts `python -m oauth2_server` on port `8080`. After a successful `main` build, CI publishes `ghcr.io/ianlintner/python-oauth2-server:latest` and an immutable `sha-<commit>` tag.
+`Dockerfile` builds a production OCI image for Azure Container Apps and other OCI runtimes. It runs as an unprivileged user and starts `python -m oauth2_server` on port `8080`. The `latest` image tracks `main` CI, not a stable release. For production, [verify and pin the release digest](#releases).
 
 The deployment must supply `OAUTH2_JWT_SECRET`, `OAUTH2_PUBLIC_URL`, and the production database configuration through the host's secret/configuration mechanism. The process validates insecure JWT secrets before it listens.
 
@@ -389,7 +389,7 @@ hickory-proto DNS-resolver advisory that doesn't apply to this driver stack.
 deployment path never imports it. Install it with the `mongo` extra:
 
 ```bash
-pip install "oauth2-server[mongo]"
+python -m pip install "${WHEEL}[mongo]"  # WHEEL is the path to the verified .whl
 # or, from this repo with uv:
 uv sync --extra mongo
 ```
@@ -773,7 +773,7 @@ derived by the app itself). If you run the app under your own uvicorn invocation
   `OAUTH2_SERVER_TRUST_PROXY_HEADERS=true`, discovery advertises RFC 8705 §5
   `mtls_endpoint_aliases` under it (divergence 61). Unset = not advertised.
 - The `dpop_jkt` → authorization-code binding (divergence 52) is now persisted in the
-  `authorization_codes.dpop_jkt` column (Rust migration `V22`, vendored under `migrations/sql/`),
+  `authorization_codes.dpop_jkt` column (V22 under `src/oauth2_server/storage/sql_migrations/`),
   so it survives multiple instances. **Apply V22 before deploying this version** (SQL backends).
 - `/oauth/userinfo` enforces DPoP nonces for `dpop_nonce_required` clients (divergence 62) and
   honors the `userinfo` member of the `claims` request (divergence 63); discovery advertises
@@ -823,7 +823,7 @@ Tuned via `src/oauth2_server/__main__.py`: uvicorn with `loop="uvloop"`,
 `http="httptools"`, and a single worker process. The worker is spawned from the
 `oauth2_server.app:build` factory (`uvicorn.run(..., factory=True)`), which
 builds its own `Config` and storage (`create_storage`, SQL by default) from
-`OAUTH2_*` env vars and runs the (idempotent, backfill-aware) migration runner on startup.
+`OAUTH2_*` env vars and runs the migration runner on startup. See [Database upgrades](#database-upgrades) before starting against an existing database.
 
 Interactive docs: FastAPI's built-in Swagger UI and OpenAPI schema are served at
 `/docs`, `/redoc` and `/openapi.json` (the Rust server uses `/swagger-ui`).
@@ -880,11 +880,11 @@ ids — never credentials or key material) to `GET /ready`. The ids come from th
 live keyset, so a seed without `signingKeys` still reports the active default
 key, as the contract's example seed does. `conformance.yaml` pins the claimed
 contract commit and the profiles claimed in CI: `core`, `token-lifecycle`,
-`oidc-basic`, `extended-grants`, `sender-constrained` and `operations`. The
+`oidc-basic`, `extended-grants`, `sender-constrained`, `operations`, `resource`
+and `hardening`. The
 `operations` metrics scenarios read their portable Prometheus family names from
 `conformance/sut-config.operations.yaml`, passed to the runner with `--sut-config`.
-The operations drafts (persistence, storage-fault, mock-IdP callbacks) remain
-deferred; see the epic and the card for the follow-up capability work.
+These claims cover stable scenarios, not all drafts or EC/EdDSA signing support.
 
 It fails closed: startup aborts (before any storage is opened) on an
 ambiguous switch value, a missing/unreadable/invalid seed, a
@@ -894,14 +894,15 @@ configured signing key. Seeded credentials are valid only in conformance mode.
 
 **SUT interface v2** (contract section 7), also conformance-mode only and not
 registered at all otherwise (they answer `404`): `GET /conformance/capabilities`
-advertises exactly `test-clock` and `dpop-nonce-mode`;
+advertises `test-clock`, `dpop-nonce-mode`, `storage-fault` and
+`provider-base-url-configurable`, plus `mtls` with the optional loopback adapter;
 `POST /conformance/clock {"advance_seconds": N}` moves every protocol time
 decision forward (cumulative, monotonic, reset on restart);
 `POST /conformance/dpop-nonce {"required": bool}` toggles server-provided DPoP
 nonces for the token and userinfo endpoints. A seeded client with
 `token_endpoint_auth_method: private_key_jwt` carries a public-only `jwks`
-(private members such as `d` are rejected). `restart`, `multi-instance` and
-`mtls` are not implemented and not advertised (this mode requires an
+(private members such as `d` are rejected). `restart` and `multi-instance`
+are not advertised (this mode requires an
 in-memory store, so there is no durable state to restart against).
 
 ```bash
@@ -911,12 +912,35 @@ OAUTH2_JWT_SECRET=$(openssl rand -hex 32) \
 uv run python -m oauth2_server
 ```
 
-## Cross-server parity smoke
+## Database upgrades
 
-Proves the Python and Rust servers can share one Postgres database — the
-Rust server's Flyway migrations create the schema, the Python migration
-runner backfills its own version-tracking table without issuing DDL, and a
-client registered via one server authenticates through the other.
+Stop writers, back up the database and rehearse on a restored copy first.
+Set `OAUTH2_DATABASE_URL` explicitly from a secret store; the default SQLite
+database is in memory. The installed CLI needs no JWT secret for migrations.
+
+```bash
+oauth2-migrate status --json   # read-only; inspect the ledger and pending versions
+oauth2-migrate apply --json    # apply pending migrations on a fresh or tracked DB
+oauth2-migrate status --json
+```
+
+SQLite and PostgreSQL use `py_schema_version`; MongoDB uses `_schema_migrations`.
+Stop on errors or checksum drift. For an untracked SQL schema, independently
+verify the exact contiguous migration prefix against the packaged SQL before
+running `oauth2-migrate adopt --through-version N` with that last version.
+Adoption records history, not missing DDL. Then run `apply` and check `status`.
+Never infer the prefix from a single table or another server's version.
+
+For legacy credentials after V28, follow the [cutover runbook](docs/credential-cutover.md)
+with the existing JWT secret. Check `python -m oauth2_server.cutover status`,
+run `python -m oauth2_server.cutover convert --yes` during downtime and verify
+zero legacy records before restarting. Decide separately whether to revoke
+issued tokens (`--revoke-issued`). Roll back with the backup and previous binary.
+
+<details><summary>Historical V21 cross-server smoke only — obsolete, not upgrade instructions</summary>
+
+This experiment predates the migration ledger and credential cutover. Its
+automatic backfill and shared database assumptions no longer apply.
 
 ```bash
 # 1. Start Postgres
@@ -1002,6 +1026,8 @@ Fixed in `src/oauth2_server/storage/sql.py` by adding a `SqlStorage._dump()`
 helper that dumps with `mode="json"` on SQLite and `mode="python"` (native
 types, datetimes included) on Postgres.
 
+</details>
+
 ## Benchmark
 
 `scripts/bench.sh` benchmarks `POST /oauth/token` (client_credentials) and
@@ -1030,91 +1056,80 @@ to SQLite on every request (SQLite serializes writes), while
 
 ## Releases
 
-Releases are two-phase and never push directly to `main`:
+### Verify and install a tagged build
 
-1. **Version bump PR.** Dispatch `.github/workflows/release-pr.yml` with a
-   version in PEP 440 form (`X.Y.Z`, or `X.Y.ZrcN`/`X.Y.ZaN`/`X.Y.ZbN`; leading
-   `v` accepted). With `dry_run: true` (the default) it only prints the diff to
-   the job summary. With `dry_run: false`
-   it creates `release/vX.Y.Z` from `main`, runs
-   `scripts/release/bump_version.py` (which updates `pyproject.toml`,
-   `__version__`, `uv.lock` and `CHANGELOG.md`), pushes **only** that branch,
-   opens a PR to `main` and dispatches `ci.yml` on the branch so the required
-   checks report on the exact PR head. GITHUB_TOKEN-created PRs do not start
-   `pull_request` workflows, hence that dispatch; `publish-image` is push-only
-   and does not run on the dispatched run.
-2. **Tag and publish.** After the bump PR is reviewed and merged through the
-   normal path, the owner dispatches `.github/workflows/release.yml` with
-   `version=X.Y.Z` (and optionally `sha=<40-char commit>`, which must be an
-   ancestor of `main`). The workflow has three jobs:
+Use the wheel or source archive from GitHub Releases, not an assumed PyPI
+publication. For builds from `release.yml` with attestations, use a clean
+empty directory, a recent authenticated GitHub CLI and Bash. Set `TAG` to
+`v` plus the version, `SHA` to the independently reviewed full commit, and
+`DIGEST` to the image index `sha256:…` in the release notes. Stop if any
+verification fails. Verify the signed checksums before using them.
 
-   - `verify` resolves the source SHA (default: `main` HEAD), stays on
-     `main` and reads the three release files at that exact commit with
-     `git show` (`git archive` is used in `publish`), then runs
-     `scripts/release/verify_gate.py`. It fails closed
-     unless `pyproject.toml` and `oauth2_server.__version__` both equal the
-     requested version, the `vX.Y.Z` tag and GitHub Release are absent, the
-     `gate`, `db-tests` and `conformance` checks all report `success` with
-     `head_sha` equal to that exact commit. Evidence is bound to CI: in
-     addition to the check runs, `verify` requires a completed `success`
-     workflow run of `ci.yml` with `event=push`, `head_branch=main` and
-     `head_sha` equal to the release SHA (a `pull_request` run or a run on a
-     side-branch commit cannot satisfy it). Check runs are fetched with
-     `gh api --paginate` and normalized by
-     `scripts/release/collect_check_runs.py`; the CI runs are selected by
-     `scripts/release/select_ci_run.py`. A same-name success on a different
-     commit never satisfies the gate, and for repeated runs the NEWEST
-     attempt is selected first, then required to be completed and successful
-     (a stale success never survives a later failure or an in-progress
-     re-run). It also refuses to overwrite an existing `:X.Y.Z` GHCR tag:
-     publication proceeds only on a confirmed manifest-not-found response,
-     never on a timeout or auth error (`scripts/release/confirm_absent.py`).
-     `workflow_dispatch` is only honoured from `main`.
-   - `publish` materialises the verified source tree from `git archive
-     <SHA>` on a `main` checkout (`persist-credentials: false`),
-     builds `Dockerfile`, and pushes
-     `ghcr.io/ianlintner/python-oauth2-server:X.Y.Z` and `:sha-<sha>` with OCI
-     version/revision labels. It never moves `latest` (main CI owns that tag)
-     and never writes to a branch. The build-push digest is verified against
-     both BARE tags (`docker buildx imagetools inspect <tag>`, never
-     `<tag>@<digest>` which would resolve the digest itself) by
-     `scripts/release/check_tag_digests.py`, which compares the reported
-     top-level manifest digest with the pushed digest for both tags.
-   - `release` re-checks that the tag/Release are still absent, treating any
-     lookup error as a hard failure rather than as absence, renders notes
-     from the CHANGELOG section plus an Artifacts table (image refs with the
-     real `@sha256:` digest, source SHA and run link), and calls
-     `gh release create vX.Y.Z --target <sha> --title vX.Y.Z --notes-file ...`.
-     It reads back `gh release view` and `git ls-remote --tags origin` into the
-     job summary and verifies both the tag ref and Release target equal the
-     verified source SHA. A failure before this step leaves no tag and no
-     Release.
-     Prerelease versions (`rcN`/`aN`/`bN`) are created with `--prerelease
-     --latest=false`, so they never become the repository's "Latest" release.
+```bash
+set -euo pipefail
+: "${TAG:?}" "${SHA:?}" "${DIGEST:?}"
+repo=ianlintner/python-oauth2-server
+image=ghcr.io/$repo
+verify=(-R "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
+        --source-ref "refs/tags/$TAG" --source-digest "$SHA")
+gh release download "$TAG" -R "$repo"
+for file in SHA256SUMS.txt *.whl *.tar.gz packages.spdx.json image-{amd64,arm64}.spdx.json; do
+  gh attestation verify "$file" "${verify[@]}"
+done
+sha256sum --check SHA256SUMS.txt
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install ./*.whl
+```
 
-   To verify a published image yourself::
+For containers, compare the top-level digest of **each bare tag** below to
+`DIGEST` (not a platform manifest). Check that both Linux architectures
+are present. Authenticate Docker to GHCR if required. Verify the index and
+pull by digest, not by a mutable tag.
 
-     docker buildx imagetools inspect ghcr.io/ianlintner/python-oauth2-server:X.Y.Z
-     docker buildx imagetools inspect ghcr.io/ianlintner/python-oauth2-server:X.Y.Z@sha256:<digest>
+```bash
+docker buildx imagetools inspect "$image:${TAG#v}"
+docker buildx imagetools inspect "$image:sha-$SHA"
+gh attestation verify "oci://$image@$DIGEST" "${verify[@]}"
+docker pull "$image@$DIGEST"
+```
 
-   Both must resolve to the same manifest digest recorded in the Release notes.
-   The image's `org.opencontainers.image.version` and `.revision` labels must
-   match the release version and source SHA. Neither phase uses a PAT, admin
-   bypass or direct push to a protected branch.
+Follow [Database upgrades](#database-upgrades) before starting the service.
+Use `python -m oauth2_server` in the virtual environment or substitute the
+verified digest reference in [Container deployment](#container-deployment).
 
-**Prerequisite (owner decision, not yet enabled):** this repository's Actions
-setting *Allow GitHub Actions to create and approve pull requests* is currently
-**false** and default workflow permissions are `read`. Phase 1 declares its own
-job permissions (`contents`, `pull-requests`, `actions`: write) but GitHub will
-still refuse the PR creation until that setting is enabled. Do not change it
-from an agent session. Until then use the fallback: run
-`uv run python scripts/release/bump_version.py X.Y.Z` locally, verify
-`uv lock --check` and `bash scripts/gate.sh`, then open the PR with the IkitClaw
-App — App-authored PRs trigger CI normally.
+### Maintainer procedure
 
-`CHANGELOG.md` follows Keep a Changelog. The bump script refuses a version
-that is not strictly greater than the current one, a `vX.Y.Z` tag that already
-exists, a lockfile diff touching anything beyond the project's own version, or
-a `uv.lock` that fails `uv lock --check` afterwards.
-
-<!-- protections verification 2026-09-28T09:32:00Z -->
+1. **Rehearse before bumping.** On a green `main` with non-empty
+   `## [Unreleased]`, dispatch `release.yml` from Actions on `main` without
+   inputs. Only `verify`, `build-wheel-dry-run` and `publish-dry-run` should
+   run. They check the installed distributions and build a local multi-platform
+   OCI archive with unsigned predicates. No registry push, signing, asset
+   upload, tag or GitHub Release is possible through this dispatch.
+2. **Prepare a normal reviewed PR.** `release-pr.yml` is a read-only preview;
+   it needs no Actions PR-creation permission. On a branch from `main`, run
+   `uv run python scripts/release/bump_version.py X.Y.Z`, `uv lock --check`
+   and `bash scripts/gate.sh`. Review the matching package versions, lockfile
+   and versioned changelog section. Merge through normal review and CI.
+3. **Wait for both push workflows** on the exact merged SHA. Rehearsal and live
+   releases require `main` ancestry and matching versions. The latest `main`
+   push run of each workflow must pass: `ci.yml` (`gate`, `db-tests`,
+   `conformance`, `container-smoke`) and `security.yml` (`gitleaks`, `pip-audit`).
+   Only checks from those runs count, even if other jobs share their names.
+4. **Owner only:** configure and verify the GitHub `release` environment's
+   required reviewers and tag restrictions before publishing. Protect `v*`
+   tag creation and prevent changes. Check for a draft Release for the tag
+   before pushing. `verify` and `publish` have read-only access to repository
+   contents, so only `release` can reliably detect drafts, after the image
+   has been pushed. Only after separate release approval,
+   the owner creates and pushes `v<version>` at that SHA. This is the live
+   trigger. The workflow requires that tag to resolve to the verified commit,
+   a matching changelog section and no existing Release. It never creates a tag.
+5. **Review the protected jobs.** `publish` requires confirmed absence of
+   the version image and pushes `linux/amd64` and `linux/arm64` to GHCR
+   without moving `latest`. `release` attaches the tested wheel, sdist,
+   SHA-256 checksums and package and per-platform SPDX SBOMs. Both jobs
+   attest build provenance. PEP 440 `rcN`, `aN` and `bN` versions are
+   prereleases and never GitHub's Latest. Verify the published artifacts as
+   above. A partial failure may leave a tag or image: inspect the run and
+   registry before recovery; do not force-move tags or overwrite an image.

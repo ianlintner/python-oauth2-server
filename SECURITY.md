@@ -31,6 +31,12 @@ tags to maintain.
 | ------- | --------- |
 | `main` (latest, pre-1.0) | :white_check_mark: |
 
+Once 1.0.0 ships, only the latest minor release line will receive
+best-effort security patches. Initially that will be `1.0.x`, until a
+newer minor or major line supersedes it. There is no fixed support term
+or commitment to backport to superseded lines. Until then, only `main`
+is supported.
+
 ## Response Expectations
 
 - Maintainers aim to acknowledge a valid report within a few business days.
