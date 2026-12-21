@@ -1,146 +1,31 @@
-name: Open release PR
-
-# Phase 1 of the two-phase, PR-gated release flow. This workflow NEVER pushes
-# to main, creates a tag, or creates a GitHub Release. It bumps the version on
-# a release/vX.Y.Z branch and opens a PR for the normal review/CI/merge path.
-# Phase 2 (release.yml, ticket 2/3) tags and publishes from merged main.
-
+name: Preview manual release preparation
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version, X.Y.Z[rcN|aN|bN] (leading v accepted)"
-        required: true
+        description: Proposed PEP 440 version (preview only)
         type: string
-      dry_run:
-        description: "Preview only: print the diff, push nothing"
-        required: false
-        type: boolean
-        default: true
+        required: true
 
-permissions:
-  contents: read
-
-concurrency:
-  group: release-pr-${{ inputs.version }}
-  cancel-in-progress: false
+permissions: {contents: read}
 
 jobs:
-  release-pr:
-    name: Prepare release branch and PR
+  preview:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-      actions: write
     steps:
-      - name: Check out main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
           fetch-depth: 0
-          persist-credentials: true
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.12"
-
-      - name: Normalize version and preflight
-        id: version
+          enable-cache: false
+      - name: Preview only; submit the bump through a normal reviewed PR
         env:
-          VERSION_INPUT: ${{ inputs.version }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os, re, sys, subprocess
-          raw = os.environ["VERSION_INPUT"]
-          version = raw[1:] if raw.startswith("v") else raw
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:(?:rc|a|b)(?:0|[1-9][0-9]*))?", version):
-              sys.exit(f"error: invalid version {raw!r}: expected X.Y.Z[rcN|aN|bN] (PEP 440)")
-          tags = subprocess.run(
-              ["git", "tag", "--list", f"v{version}"],
-              capture_output=True, text=True, check=True,
-          ).stdout.strip()
-          if tags:
-              sys.exit(f"error: tag v{version} already exists")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"version={version}\n")
-          PY
-
-      - name: Assert branch does not exist
-        env:
-          BRANCH: release/v${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
-            echo "error: branch $BRANCH already exists; delete it manually or choose another version" >&2
-            exit 1
-          fi
-
-      - name: Create release branch
-        env:
-          BRANCH: release/v${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$BRANCH" origin/main
-
-      - name: Run version bump
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: uv run python scripts/release/bump_version.py "$VERSION"
-
-      - name: Show diff in job summary
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          DRY_RUN: ${{ inputs.dry_run }}
-        run: |
-          {
-            echo "### Release $VERSION (dry run: $DRY_RUN)"
-            echo
-            echo '```diff'
-            git --no-pager diff --stat
-            git --no-pager diff -- pyproject.toml src/oauth2_server/__init__.py CHANGELOG.md uv.lock
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Commit and push release branch
-        if: ${{ !inputs.dry_run }}
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          BRANCH: release/v${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          git add pyproject.toml src/oauth2_server/__init__.py uv.lock CHANGELOG.md
-          git commit -m "chore(release): bump version to $VERSION"
-          # Only this branch is pushed. main is never written by this workflow.
-          git push --set-upstream origin "$BRANCH"
-
-      - name: Open release PR
-        if: ${{ !inputs.dry_run }}
-        id: pr
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-          BRANCH: release/v${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh pr create \
-            --repo "$GITHUB_REPOSITORY" \
-            --base main --head "$BRANCH" \
-            --title "chore(release): v$VERSION" \
-            --body-file .github/release-pr-body.md
-
-      - name: Dispatch CI on the release branch
-        if: ${{ !inputs.dry_run }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BRANCH: release/v${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          # GITHUB_TOKEN-created PRs do not start pull_request workflows; the
-          # workflow_dispatch event on ci.yml reports the same required checks
-          # against this exact branch head (integration 15368).
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          python3 scripts/release/bump_version.py -- "$VERSION"
+          git diff --check
+          git diff

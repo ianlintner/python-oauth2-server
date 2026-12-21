@@ -17,8 +17,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "release" / "verify_gate.py"
 SHA = "0123456789abcdef0123456789abcdef01234567"
-REQUIRED_CHECKS = ("gate", "db-tests", "conformance")
+REQUIRED_CHECKS = ("gate", "db-tests", "conformance", "container-smoke", "gitleaks", "pip-audit")
 TRUSTED_RUN = {
+    "path": ".github/workflows/ci.yml",
+    "check_suite_id": 1,
     "name": "CI",
     "event": "push",
     "head_branch": "main",
@@ -33,6 +35,9 @@ def workflow_runs(**overrides):
     run = dict(TRUSTED_RUN)
     run.update(overrides)
     return [run]
+
+
+SECURITY = workflow_runs(path=".github/workflows/security.yml", check_suite_id=2)
 
 
 @pytest.fixture(scope="module")
@@ -84,6 +89,8 @@ def check_runs(
         items.append(
             {"name": name, "status": "completed", "conclusion": "success", "head_sha": SHA}
         )
+    for item in items:
+        item["check_suite"] = {"id": 2 if item["name"] in ("gitleaks", "pip-audit") else 1}
     return {"total_count": len(items), "check_runs": items}
 
 
@@ -115,8 +122,12 @@ def verify(
     sha=SHA,
     ancestor=True,
     runs_evidence=None,
+    security=SECURITY,
+    **kwargs,
 ):
     return gate.verify(
+        security_workflow_runs=security,
+        **kwargs,
         version=version,
         sha=sha,
         pyproject=files["pyproject.toml"],
@@ -202,7 +213,7 @@ def test_pending_check_fails(gate, files):
 
 
 def test_paginated_success_is_accepted(gate, files):
-    runs = check_runs(names_success=("gate",), extra=("db-tests", "conformance"))
+    runs = check_runs(names_success=("gate",), extra=REQUIRED_CHECKS[1:])
     ctx = verify(gate, files, runs=runs)
     assert ctx.version == "0.1.0"
 
@@ -274,6 +285,60 @@ def test_final_version_is_not_prerelease(gate, files):
     assert verify(gate, files).prerelease is False
 
 
+@pytest.mark.parametrize("name", REQUIRED_CHECKS)
+def test_check_requires_correct_workflow_suite(gate, files, name):
+    runs = check_runs()
+    next(r for r in runs["check_runs"] if r["name"] == name)["check_suite"] = {"id": 3}
+    with pytest.raises(gate.VerifyError, match=name):
+        verify(gate, files, runs=runs)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"head_sha": "b" * 40},
+        {"event": "pull_request"},
+        {"head_branch": "dev"},
+        {"conclusion": "failure"},
+    ],
+)
+def test_security_must_be_green_push_on_main(gate, files, override):
+    with pytest.raises(gate.VerifyError, match="security.yml"):
+        verify(gate, files, security=[dict(SECURITY[0], **override)])
+
+
+def test_existing_tag_must_resolve_to_sha_without_release(gate, files):
+    args = dict(tags=["v0.1.0"], tag_mode="existing", tag_sha=SHA)
+    assert verify(gate, files, **args).tag == "v0.1.0"
+    for invalid in (dict(tags=[]), dict(tag_sha="f" * 40), dict(releases=args["tags"])):
+        with pytest.raises(gate.VerifyError, match="v0.1.0"):
+            verify(gate, files, **(args | invalid))
+
+
+def test_rehearsal_requires_unreleased_instead_of_version_and_tag(gate, files):
+    args = dict(dry_run=True, tags=["v0.1.0"], releases=["v0.1.0"])
+    with pytest.raises(gate.VerifyError, match="Unreleased"):
+        verify(gate, files, **args)
+    files["CHANGELOG.md"] = "## [Unreleased]\n- new\n"
+    assert "- new" in verify(gate, files, **args).notes
+    assert verify(gate, files, dry_run=True, tag_mode="existing").tag == "v0.1.0"
+    for change in (
+        dict(ancestor=False),
+        dict(sha="bad"),
+        dict(security=[]),
+        dict(runs_evidence=[]),
+    ):
+        with pytest.raises(gate.VerifyError):
+            verify(gate, files, dry_run=True, **change)
+    for name in REQUIRED_CHECKS:
+        runs = check_runs(names_success=set(REQUIRED_CHECKS) - {name})
+        with pytest.raises(gate.VerifyError, match=name):
+            verify(gate, files, dry_run=True, runs=runs)
+    files["__init__.py"] = '__version__ = "0.0.1"'
+    with pytest.raises(gate.VerifyError, match="drift"):
+        verify(gate, files, dry_run=True)
+
+
 def test_prerelease_output_in_cli(tmp_path: Path, gate, files):
     root = tmp_path / "repo"
     root.mkdir()
@@ -283,6 +348,9 @@ def test_prerelease_output_in_cli(tmp_path: Path, gate, files):
     (root / "CHANGELOG.md").write_text("## [0.1.0a1]\n\n- alpha\n")
     (root / "checks.json").write_text(json.dumps(check_runs()))
     (root / "workflow-runs.json").write_text(json.dumps({"workflow_runs": workflow_runs()}))
+    (root / "security.json").write_text(json.dumps({"workflow_runs": SECURITY}))
+    (tmp_path / "tags.txt").touch()
+    (tmp_path / "releases.txt").touch()
     out = tmp_path / "out.txt"
     rc = gate.main(
         [
@@ -296,6 +364,12 @@ def test_prerelease_output_in_cli(tmp_path: Path, gate, files):
             str(root / "checks.json"),
             "--workflow-runs",
             str(root / "workflow-runs.json"),
+            "--security-workflow-runs",
+            str(root / "security.json"),
+            "--tags-file",
+            str(tmp_path / "tags.txt"),
+            "--releases-file",
+            str(tmp_path / "releases.txt"),
             "--ancestor",
             "true",
             "--github-output",
@@ -342,6 +416,9 @@ def test_cli_writes_outputs(tmp_path: Path, gate, files):
     (root / "CHANGELOG.md").write_text(files["CHANGELOG.md"])
     (root / "checks.json").write_text(json.dumps(check_runs()))
     (root / "workflow-runs.json").write_text(json.dumps({"workflow_runs": workflow_runs()}))
+    (root / "security.json").write_text(json.dumps({"workflow_runs": SECURITY}))
+    (tmp_path / "tags.txt").touch()
+    (tmp_path / "releases.txt").touch()
     out = tmp_path / "outputs.txt"
     notes = tmp_path / "notes.md"
     rc = gate.main(
@@ -356,6 +433,8 @@ def test_cli_writes_outputs(tmp_path: Path, gate, files):
             str(root / "checks.json"),
             "--workflow-runs",
             str(root / "workflow-runs.json"),
+            "--security-workflow-runs",
+            str(root / "security.json"),
             "--tags-file",
             str(tmp_path / "tags.txt"),
             "--releases-file",

@@ -9,7 +9,17 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "release"))
+import select_ci_run  # noqa: E402
 import verify_gate  # noqa: E402
+
+
+def test_select_security_rejects_stale_or_wrong_workflow():
+    good = dict(_trusted_run(), path=".github/workflows/security.yml")
+    newer = dict(good, id=2, status="queued", conclusion=None)
+    assert select_ci_run.select([good, newer], SHA, "security.yml") is None
+    assert select_ci_run.select([good], SHA, "ci.yml") is None
+    assert select_ci_run.select([good], SHA, "security.yml") == good
+
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -35,15 +45,22 @@ def _runs():
                 "conclusion": "success",
                 "head_sha": SHA,
                 "id": i + 1,
+                "check_suite": {"id": 2 if name in ("gitleaks", "pip-audit") else 1},
                 "completed_at": f"2026-12-11T05:00:0{i}Z",
             }
-            for i, name in enumerate(("gate", "db-tests", "conformance"))
+            for i, name in enumerate(verify_gate.REQUIRED_CHECKS)
         ]
     }
 
 
+def _security():
+    return [dict(_trusted_run(), path=".github/workflows/security.yml", check_suite_id=2)]
+
+
 def _trusted_run():
     return {
+        "path": ".github/workflows/ci.yml",
+        "check_suite_id": 1,
         "name": "CI",
         "event": "push",
         "head_branch": "main",
@@ -79,7 +96,9 @@ def test_unfinished_latest_attempt_blocks_even_with_older_success():
             init=_files()["__init__.py"],
             changelog=_files()["CHANGELOG.md"],
             check_runs=runs,
+            workflow_runs=[_trusted_run()],
             sha_is_ancestor_of_main=True,
+            security_workflow_runs=_security(),
         )
 
 
@@ -94,6 +113,7 @@ def test_missing_workflow_run_evidence_fails_closed():
             changelog=_files()["CHANGELOG.md"],
             check_runs=_runs(),
             sha_is_ancestor_of_main=True,
+            security_workflow_runs=_security(),
             workflow_runs=[],
         )
 
@@ -111,6 +131,7 @@ def test_pull_request_workflow_run_does_not_satisfy_gate():
             changelog=_files()["CHANGELOG.md"],
             check_runs=_runs(),
             sha_is_ancestor_of_main=True,
+            security_workflow_runs=_security(),
             workflow_runs=[run],
         )
 
@@ -127,6 +148,7 @@ def test_workflow_run_on_other_sha_does_not_satisfy_gate():
             changelog=_files()["CHANGELOG.md"],
             check_runs=_runs(),
             sha_is_ancestor_of_main=True,
+            security_workflow_runs=_security(),
             workflow_runs=[run],
         )
 
@@ -140,6 +162,7 @@ def test_success_with_trusted_push_run_is_accepted():
         changelog=_files()["CHANGELOG.md"],
         check_runs=_runs(),
         sha_is_ancestor_of_main=True,
+        security_workflow_runs=_security(),
         workflow_runs=[_trusted_run()],
     )
     assert ctx.tag == "v0.1.0"
@@ -157,5 +180,6 @@ def test_failed_workflow_run_blocks():
             changelog=_files()["CHANGELOG.md"],
             check_runs=_runs(),
             sha_is_ancestor_of_main=True,
+            security_workflow_runs=_security(),
             workflow_runs=[run],
         )
