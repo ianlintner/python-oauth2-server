@@ -108,6 +108,7 @@ async def post_to_public_https_target(
     *,
     content: str,
     headers: dict[str, str],
+    allow_insecure_loopback: bool = False,
 ) -> httpx.Response:
     """POST to an `https` URL whose every resolved address is public.
 
@@ -115,7 +116,17 @@ async def post_to_public_https_target(
     `Host` header and TLS server name), redirects are not followed, and the
     caller's client timeout applies. Raises `OutboundTargetError` when the URL
     is not https, has no host, or any resolved address is non-public.
+
+    `allow_insecure_loopback` is passed **only** by the logout route when
+    conformance mode is on (D4): it admits a plaintext `http://` URL on a
+    literal loopback host (`127.0.0.1` / `localhost` / `::1`, no embedded
+    credentials, no query/fragment), which is where the contract's
+    logout receiver listens. Every other target — and every call with the
+    default `False`, including `allow_insecure_defaults=True` social
+    endpoints — goes through the resolve-then-pin public-address guard.
     """
+    if allow_insecure_loopback and _is_loopback_http(url):
+        return await http_client.post(url, content=content, headers=headers, follow_redirects=False)
     pinned_url, pinned_headers, sni_host = await _pinned_url(http_client, url)
     return await http_client.post(
         pinned_url,

@@ -30,7 +30,7 @@ from oauth2_server.keys import KeySet, rsa_public_key
 from oauth2_server.models import Client
 from oauth2_server import clock
 from oauth2_server.services.outbound import OutboundTargetError, post_to_public_https_target
-from oauth2_server.sessions import current_user_id
+from oauth2_server.sessions import current_user_id, session_client_ids
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -189,6 +189,7 @@ async def _dispatch_backchannel_logout(
     keyset: KeySet | None,
     sub: str | None,
     sid: str | None,
+    allow_insecure_loopback: bool = False,
 ) -> None:
     now = int(clock.time())
     claims: dict = {
@@ -228,6 +229,7 @@ async def _dispatch_backchannel_logout(
             client.backchannel_logout_uri,
             content=f"logout_token={logout_token}",
             headers={"Content-Type": "application/x-www-form-urlencoded"},
+            allow_insecure_loopback=allow_insecure_loopback,
         )
     except OutboundTargetError:
         logger.warning(
@@ -248,9 +250,12 @@ async def _dispatch_backchannel_logout_bounded(
     keyset: KeySet | None,
     sub: str | None,
     sid: str | None,
+    allow_insecure_loopback: bool = False,
 ) -> None:
     async with semaphore:
-        await _dispatch_backchannel_logout(http_client, client, config, keyset, sub, sid)
+        await _dispatch_backchannel_logout(
+            http_client, client, config, keyset, sub, sid, allow_insecure_loopback
+        )
 
 
 def _redirect_script(url: str) -> str:
@@ -304,10 +309,13 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     # The user bound to this browser's login session (None without one).
     # Only this session-derived identity is used to address back-channel
     # logout, and a hint only triggers revocation when it names this same
-    # user; query parameters are never trusted for either. No `sid` is
-    # issued yet, so a session id exists only if a session stored one.
+    # user; query parameters are never trusted for either. `sid` is the
+    # login session's random session_id, stamped on every ID token issued
+    # from this session and on the logout token of a session-required client.
+    # Read all three BEFORE the session is purged below.
     session_user = current_user_id(request)
     sid = request.session.get("session_id")
+    participating_ids: set[str] = set(session_client_ids(request))
 
     hint_sub: str | None = None
     hint_clients: list[Client] = []
@@ -332,13 +340,49 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
         if isinstance(claim_sub, str) and claim_sub:
             hint_sub = claim_sub
 
-    # --- post_logout_redirect_uri: must be a post-logout URI of the client
-    # identified by the hint (no hint -> nothing to match against) ---
+    # A validated hint for the caller's OWN session is itself proof of
+    # participation: in a conformance run (and in any client that drives
+    # logout from a fresh cookie jar) the session cookie never carried the
+    # `session_clients` entry that `/oauth/authorize` would have added, so
+    # the hinted clients are unioned in. A hint for some other user adds
+    # nothing — it cannot attach clients to a session it does not own.
+    if session_user is not None and hint_sub == session_user:
+        participating_ids |= {c.client_id for c in hint_clients}
+
+    # --- participating RPs (D2.5): clients that asked for a code in this
+    # browser session, resolved to registered Client rows for no-hint
+    # post_logout_redirect_uri matching below. ---
+    all_clients: list[Client] | None = None
+
+    async def _all_clients() -> list[Client]:
+        nonlocal all_clients
+        if all_clients is None:
+            all_clients = await storage.list_all_clients()
+        return all_clients
+
+    # --- post_logout_redirect_uri: must be registered on the client(s) the
+    # hint identifies, or — when no hint was supplied — on one of the
+    # participating session clients (D3.1). Validated BEFORE any revocation,
+    # session clear or notification. ---
     redirect_url: str | None = None
+    initiating_client_ids: set[str] = set()
     if post_logout_redirect_uri:
-        error = _validate_post_logout_redirect_uri(post_logout_redirect_uri, hint_clients)
+        if id_token_hint:
+            candidates = hint_clients
+        else:
+            candidate_ids = participating_ids
+            candidates = [c for c in await _all_clients() if c.client_id in candidate_ids]
+        error = _validate_post_logout_redirect_uri(post_logout_redirect_uri, candidates)
         if error:
             return _error(error)
+        if id_token_hint:
+            initiating_client_ids = {c.client_id for c in candidates}
+        else:
+            initiating_client_ids = {
+                c.client_id
+                for c in candidates
+                if post_logout_redirect_uri in c.get_post_logout_redirect_uris()
+            }
         redirect_url = _append_state(post_logout_redirect_uri, state)
 
     # --- 2. Revoke only for a hint that matches the caller's own session ---
@@ -348,12 +392,14 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     # --- 3. Always purge the browser session, hint or not ---
     request.session.clear()
 
-    clients = await storage.list_all_clients()
+    clients = [c for c in await _all_clients() if c.client_id in participating_ids]
 
-    # --- 4. Back-channel logout: only for a session that really existed.
-    # Dispatch runs after the response is sent (bounded concurrency), so
-    # slow RPs never hold up the caller. ---
+    # --- 4. Back-channel logout: only for a session that really existed, and
+    # only to the clients that participated in it. Dispatch runs after the
+    # response is sent (bounded concurrency), so slow RPs never hold up the
+    # caller. The loopback `http://` exception is conformance-mode only. ---
     if session_user is not None:
+        allow_insecure_loopback = getattr(request.app.state, "conformance", None) is not None
         http_client = request.app.state.http_client
         semaphore = asyncio.Semaphore(_BACKCHANNEL_CONCURRENCY)
         for client in clients:
@@ -369,10 +415,20 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
                 keyset,
                 session_user,
                 token_sid,
+                allow_insecure_loopback=allow_insecure_loopback,
             )
 
-    # --- 5. Front-channel logout: triggers whenever ANY client subscribes ---
-    frontchannel_clients = [c for c in clients if c.frontchannel_logout_uri]
+    # --- 5. Front-channel logout: participating clients that subscribe. When
+    # a post_logout_redirect_uri is present the initiating RP is driving the
+    # navigation itself and awaits the 302 — it gets no iframe. Without one,
+    # every participating front-channel RP gets an iframe (including the
+    # initiating RP). ---
+    frontchannel_clients = [
+        c
+        for c in clients
+        if c.frontchannel_logout_uri
+        and not (redirect_url is not None and c.client_id in initiating_client_ids)
+    ]
     if frontchannel_clients:
         page = _render_frontchannel_page(frontchannel_clients, config.issuer, sid, redirect_url)
         return HTMLResponse(page)

@@ -318,6 +318,7 @@ def _mint_id_token(
     nonce: str | None = None,
     code: str | None = None,
     claims_selection: ClaimsSelection | None = None,
+    sid: str | None = None,
 ) -> str:
     """Thin wrapper over `services.id_token.mint_id_token` for this endpoint's
     three grant branches (authorization_code, refresh_token, device_code).
@@ -345,6 +346,7 @@ def _mint_id_token(
         access_token=access_token,
         code=code,
         claims_selection=claims_selection,
+        sid=sid,
     )
 
 
@@ -679,6 +681,7 @@ async def token(request: Request) -> JSONResponse:
                     claims_selection=select_id_token_claims(
                         auth_code.claims_request, scope=auth_code.scope
                     ),
+                    sid=auth_code.sid,
                 )
             except ValueError as exc:
                 logger.error("ID token issuance failed: %r", exc)

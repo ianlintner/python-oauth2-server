@@ -72,6 +72,7 @@ class AuthorizeService:
         resource: str | None = None,
         claims_request: str | None = None,
         dpop_jkt: str | None = None,
+        sid: str | None = None,
     ) -> AuthorizationCode:
         now = clock.now()
         auth_code = AuthorizationCode(
@@ -90,6 +91,7 @@ class AuthorizeService:
             claims_request=claims_request,
             token_family=uuid.uuid4().hex,
             dpop_jkt=dpop_jkt,
+            sid=sid,
         )
         await self._storage.save_authorization_code(auth_code)
         return auth_code

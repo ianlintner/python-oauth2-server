@@ -1107,9 +1107,13 @@ def test_seed_v1_rejects_bad_logout_and_mtls_client_fields(field, value):
         # backchannel_logout_uri is POSTed to by the server, so it needs the
         # https + public-host (SSRF-class) guard, not the lax http(s) regex.
         ("backchannel_logout_uri", "http://169.254.169.254/latest"),
-        ("backchannel_logout_uri", "http://127.0.0.1:8081/x"),
+        ("backchannel_logout_uri", "http://10.0.0.5:8081/x"),
         ("backchannel_logout_uri", "https://localhost/x"),
         ("backchannel_logout_uri", "https://169.254.169.254/x"),
+        # Loopback http is admitted only on a literal loopback host — the
+        # userinfo form and the non-loopback private host still fail.
+        ("backchannel_logout_uri", "http://user:pw@127.0.0.1:8081/x"),
+        ("backchannel_logout_uri", "http://127.0.0.1:8081/x#frag"),
         # Same loopback/private-host rejection for the redirect-style URIs.
         ("frontchannel_logout_uri", "http://169.254.169.254/x"),
         ("post_logout_redirect_uris", "['http://169.254.169.254/x']"),

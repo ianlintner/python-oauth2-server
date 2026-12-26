@@ -28,6 +28,56 @@ ISSUER = "https://auth.example.com"
 JWT_SECRET = "unit-test-secret-not-for-production-0123456789abcdef"
 
 
+def _session_cookie(client):
+    """(signer, session-data dict) for the browser session cookie.
+
+    `/oauth/authorize` re-sets the session cookie under a second path, so the
+    jar can hold two copies; the newest (longest) one is the live value.
+    """
+    import base64
+
+    from itsdangerous import TimestampSigner
+
+    from oauth2_server.security import derive_session_key
+
+    values = [c.value for c in client.cookies.jar if c.name == "oauth2_session"]
+    assert values, "login session cookie missing"
+    signer = TimestampSigner(derive_session_key(JWT_SECRET))
+    # The live cookie is the one with the most keys, i.e. the most recent
+    # write (the login one carries acr/amr/session_id already).
+    decoded = [json.loads(base64.b64decode(signer.unsign(v))) for v in values]
+    return signer, max(decoded, key=lambda d: len(d))
+
+
+def _sid_cookie(client) -> str:
+    """The `session_id` the login session cookie carries (BCL-2.2 `sid`)."""
+    return _session_cookie(client)[1]["session_id"]
+
+
+def _record_participant(client, client_id: str = "client1") -> None:
+    """Add `client_id` to the session's participating-RP list.
+
+    `/oauth/authorize` does this for every real authorization; these logout
+    tests drive `/oauth/logout` directly, so they set it the same way.
+    """
+    import base64
+
+    signer, data = _session_cookie(client)
+    ids = list(data.get("session_clients") or [])
+    if client_id in ids:
+        ids.remove(client_id)
+    ids.append(client_id)
+    data["session_clients"] = ids
+    encoded = base64.b64encode(json.dumps(data).encode())
+    cookie = signer.sign(encoded).decode()
+    # Replace every stored copy — the authorize response re-sets the cookie
+    # under a second path, so a plain jar lookup would be ambiguous.
+    for stored in list(client.cookies.jar):
+        if stored.name == "oauth2_session":
+            client.cookies.jar.clear(stored.domain, stored.path, stored.name)
+    client.cookies.set("oauth2_session", cookie)
+
+
 def _id_token_hint(*, sub: str, aud: str, exp: int = 9999999999) -> str:
     return jwt.encode(
         {"iss": ISSUER, "sub": sub, "aud": aud, "exp": exp, "iat": 0},
@@ -153,6 +203,7 @@ async def test_logout_renders_frontchannel_iframes(client_app):
         frontchannel_logout_session_required=True,
     )
     await login_session(client_app)
+    _record_participant(client_app)
 
     resp = await client_app.get("/oauth/logout")
     assert resp.status_code == 200, resp.text
@@ -250,6 +301,7 @@ async def test_backchannel_logout_token_signed_with_published_key(rsa_pem):
         captured = _capture_http(client_app.app)
         await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await client_app.get("/oauth/logout")
         assert resp.status_code == 200, resp.text
 
@@ -381,6 +433,8 @@ async def _deliver_to_multiple_clients(client_app):
         backchannel_logout_session_required=False,
     )
     await login_session(client_app)
+    _record_participant(client_app, "client1")
+    _record_participant(client_app, "client2")
 
     id_token_hint = _id_token_hint(sub="u1", aud="client1")
     resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
@@ -552,6 +606,7 @@ async def test_frontchannel_logout_allows_inline_script_and_rp_iframes(client_ap
         frontchannel_logout_session_required=True,
     )
     await login_session(client_app)
+    _record_participant(client_app)
     resp = await client_app.get("/oauth/logout")
     assert resp.status_code == 200, resp.text
     assert "<iframe" in resp.text

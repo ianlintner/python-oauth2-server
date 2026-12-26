@@ -271,18 +271,41 @@ BACKCHANNEL_LOGOUT_URI_ERROR = (
     "backchannel_logout_uri must be an absolute https URL with a public host"
 )
 
+# Conformance-only loopback exception (D4): the contract's logout receiver is
+# `http://127.0.0.1:<port>/...`, so conformance seed loading (only) also
+# accepts a plaintext loopback host with no embedded userinfo.
+_LOOPBACK_LOGOUT_HOSTS = ("127.0.0.1", "localhost", "::1")
 
-def is_valid_backchannel_logout_uri(uri: str) -> bool:
+
+def _is_loopback_logout_http(uri: str) -> bool:
+    """An `http` URL on a literal loopback host, without userinfo or fragment."""
+    try:
+        parsed = urlparse(uri)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "http" or not parsed.netloc or parsed.fragment or uri.endswith("#"):
+        return False
+    if parsed.username or parsed.password or (port is None and parsed.netloc.endswith(":")):
+        return False
+    return parsed.hostname in _LOOPBACK_LOGOUT_HOSTS
+
+
+def is_valid_backchannel_logout_uri(uri: str, *, allow_insecure_loopback: bool = False) -> bool:
     """Whether `uri` is acceptable as a client `backchannel_logout_uri`.
 
-    The server POSTs to this URL itself, so it must be an `https` URL (a
-    relying party is a server; the RFC 8252 loopback exception does not
-    apply) whose host is not a loopback/link-local/unspecified name or
-    literal (see `is_valid_jwks_uri`) and not a private or otherwise
-    non-global IP literal in any spelling. Hostnames are additionally checked
-    against their resolved addresses at dispatch time
-    (`services/outbound.py`).
+    The server POSTs to this URL itself, so it must be an `https` URL (the RFC
+    8252 loopback exception does not apply) whose host is not a loopback or
+    link-local/unspecified name or literal (see `is_valid_jwks_uri`) and not a
+    private or non-global IP literal in any spelling; hostnames are checked
+    again against their resolved addresses at dispatch (`services/outbound.py`).
+
+    `allow_insecure_loopback` is passed **only** by conformance seed loading,
+    admitting `http://` on a literal loopback host (the contract's receiver);
+    every other caller keeps the strict https + public-host rule.
     """
+    if allow_insecure_loopback and _is_loopback_logout_http(uri):
+        return True
     # Parse the authority strictly first: an unmatched IPv6 bracket makes
     # `urlparse` raise, and a non-numeric, out-of-range or empty port is only
     # noticed when `.port` is read. All of those are plain validation failures.

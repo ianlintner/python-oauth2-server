@@ -49,7 +49,7 @@ async def test_fresh_postgres(database):
         async with store._engine.connect() as conn:
             assert (
                 await conn.exec_driver_sql("SELECT count(*) FROM py_schema_version")
-            ).scalar() == 28
+            ).scalar() == 29
             nullable = await conn.exec_driver_sql(
                 "SELECT is_nullable FROM information_schema.columns WHERE table_schema='public' "
                 "AND table_name='tokens' AND column_name='user_id'"
@@ -73,7 +73,7 @@ async def test_concurrent_upgrade(engine, tmp_path):
     await asyncio.gather(m.run_migrations(engine), m.run_migrations(engine))
     async with engine.connect() as conn:
         rows = await conn.exec_driver_sql("SELECT checksum FROM py_schema_version")
-        assert [len(row.checksum) for row in rows] == [64] * 28
+        assert [len(row.checksum) for row in rows] == [64] * 29
 
 
 async def test_view_is_not_a_legacy_table(engine):
@@ -89,7 +89,7 @@ async def test_legacy_adoption(engine):
         await conn.exec_driver_sql("DROP TABLE py_schema_version")
     with pytest.raises(m.LegacySchemaAdoptionRequired):
         await m.run_migrations(engine)
-    await m.adopt_legacy_schema(engine, through_version=28)
+    await m.adopt_legacy_schema(engine, through_version=29)
     await m.run_migrations(engine)
 
 
@@ -98,7 +98,7 @@ async def test_legacy_adoption(engine):
     [
         ("DELETE FROM py_schema_version WHERE version=7", "MigrationGapError"),
         ("UPDATE py_schema_version SET checksum='' WHERE version=4", "MigrationChecksumError"),
-        ("INSERT INTO py_schema_version (version) VALUES (29)", "MigrationDowngradeError"),
+        ("INSERT INTO py_schema_version (version) VALUES (30)", "MigrationDowngradeError"),
     ],
 )
 async def test_refusal(engine, statement, error):
