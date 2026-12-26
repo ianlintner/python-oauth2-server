@@ -32,6 +32,7 @@ from tests.test_logout import (
 )
 from tests.test_token_endpoint import run_code_flow
 
+
 @pytest.fixture(scope="module")
 def rsa_pem() -> str:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)

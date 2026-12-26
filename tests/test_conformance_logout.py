@@ -46,11 +46,7 @@ users:
     ],
 )
 def test_seed_loads_a_loopback_http_backchannel_logout_uri(uri):
-    seed = Seed.parse(
-        SEED_LOOPBACK_LOGOUT.replace(
-            "http://127.0.0.1:8099/backchannel-logout", uri
-        )
-    )
+    seed = Seed.parse(SEED_LOOPBACK_LOGOUT.replace("http://127.0.0.1:8099/backchannel-logout", uri))
     assert seed.clients[0].backchannel_logout_uri == uri
 
 
