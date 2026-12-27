@@ -179,3 +179,22 @@ def test_cli_adoption_and_errors(tmp_path):
     cli(url, "adopt", "--through-version", "2", code=3)
     assert cli(url, "adopt", "--through-version", "1")["current_version"] == 1
     assert "password" not in cli("broken://user:password@host", "status", code=1)
+
+
+async def test_v29_adds_sid_to_codes_and_tokens(engine):
+    """V29 creates `authorization_codes.sid`/`auth_time` and `tokens.sid`
+    (refresh keeps the `sid`), all nullable on pre-existing rows."""
+    await m.run_migrations(engine)
+    async with engine.begin() as conn:
+        cols = {
+            row[1]: row
+            for row in (
+                await conn.exec_driver_sql("PRAGMA table_info(authorization_codes)")
+            ).fetchall()
+        }
+        assert "sid" in cols and cols["sid"][3] == 0
+        assert "auth_time" in cols and cols["auth_time"][3] == 0
+        token_cols = {
+            row[1] for row in (await conn.exec_driver_sql("PRAGMA table_info(tokens)")).fetchall()
+        }
+        assert "sid" in token_cols

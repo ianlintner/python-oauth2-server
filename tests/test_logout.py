@@ -543,6 +543,99 @@ async def test_logout_hint_for_other_user_does_not_revoke(client_app):
     assert introspect_resp.json()["active"] is True
 
 
+async def test_logout_hint_must_be_an_id_token(client_app):
+    """An access, introspection or logout token signed with the same key is
+    not an ID token; rejecting it keeps a hint from proving a session."""
+    await login_session(client_app)
+    tokens = {
+        "at+jwt": jwt.encode(
+            {"iss": ISSUER, "sub": "u1", "aud": "client1", "exp": 9999999999, "iat": 0},
+            JWT_SECRET,
+            algorithm="HS256",
+            headers={"typ": "at+jwt"},
+        ),
+        "logout+jwt": jwt.encode(
+            {
+                "iss": ISSUER,
+                "sub": "u1",
+                "aud": "client1",
+                "exp": 9999999999,
+                "iat": 0,
+                "jti": "j1",
+                "sid": "s1",
+                "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+            },
+            JWT_SECRET,
+            algorithm="HS256",
+            headers={"typ": "logout+jwt"},
+        ),
+        "events-without-typ": jwt.encode(
+            {
+                "iss": ISSUER,
+                "sub": "u1",
+                "aud": "client1",
+                "exp": 9999999999,
+                "iat": 0,
+                "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+            },
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "no-audience": jwt.encode(
+            {"iss": ISSUER, "sub": "u1", "exp": 9999999999, "iat": 0},
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+    }
+    for name, token in tokens.items():
+        resp = await client_app.get("/oauth/logout", params={"id_token_hint": token})
+        assert resp.status_code == 400, f"{name}: {resp.text}"
+
+
+async def test_logout_hint_with_mismatched_sid_adds_no_client_and_revokes_nothing(client_app):
+    """An ID token from an older session of the same user carries a `sid`
+    that is not the current `session_id`: it may still name the redirect,
+    but adds no RP to `session_clients` and revokes nothing."""
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200)
+
+    resp, _code = await run_code_flow(client_app, scope="openid")
+    assert resp.status_code == 200, resp.text
+    access_token = resp.json()["access_token"]
+    issued = resp.json()["id_token"]
+    current_sid = jwt.decode(issued, options={"verify_signature": False})["sid"]
+
+    await reseed_client(
+        client_app,
+        backchannel_logout_uri="https://rp.example/bc",
+        backchannel_logout_session_required=False,
+    )
+    client_app.app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), timeout=10
+    )
+    stale = jwt.encode(
+        {
+            "iss": ISSUER,
+            "sub": "u1",
+            "aud": "client1",
+            "exp": 9999999999,
+            "iat": 0,
+            "sid": current_sid + "-old",
+        },
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+    logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": stale})
+    assert logout_resp.status_code == 200, logout_resp.text
+    assert captured == []
+
+    introspect_resp = await post_introspect(client_app, access_token)
+    assert introspect_resp.json()["active"] is True
+
+
 # ---------------------------------------------------------------------------
 # GET /oauth/check_session
 # ---------------------------------------------------------------------------

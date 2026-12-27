@@ -362,6 +362,7 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     hint_sid: str | None = None
     hint_clients: list[Client] = []
     hint_present = bool(id_token_hint)
+    hint_matches_session = False
 
     # --- 1. id_token_hint: decode, aud check, identify the requesting client ---
     if id_token_hint:
@@ -424,7 +425,7 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     redirect_url: str | None = None
     initiating_client_ids: set[str] = set()
     if post_logout_redirect_uri:
-        if id_token_hint:
+        if hint_present:
             candidates = hint_clients
         else:
             candidate_ids = participating_ids
@@ -432,7 +433,7 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
         error = _validate_post_logout_redirect_uri(post_logout_redirect_uri, candidates)
         if error:
             return _error(error)
-        if id_token_hint:
+        if hint_present:
             initiating_client_ids = {c.client_id for c in candidates}
         else:
             initiating_client_ids = {

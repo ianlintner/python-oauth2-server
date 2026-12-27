@@ -55,6 +55,11 @@ async def test_fresh_postgres(database):
                 "AND table_name='tokens' AND column_name='user_id'"
             )
             assert nullable.scalar_one() == "YES"
+            token_sid = await conn.exec_driver_sql(
+                "SELECT data_type, is_nullable FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name='tokens' AND column_name='sid'"
+            )
+            assert tuple(token_sid.one()) == ("text", "YES")
     finally:
         await store._engine.dispose()
 
