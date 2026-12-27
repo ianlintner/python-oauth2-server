@@ -323,14 +323,16 @@ async def test_backchannel_logout_token_signed_with_published_key(rsa_pem):
             jwt.decode(token, JWT_SECRET, algorithms=["HS256"], options={"verify_aud": False})
 
 
-async def test_backchannel_logout_skipped_without_rs256_key(client_app):
+async def test_backchannel_logout_skipped_without_rs256_key(client_app, caplog):
     """No RS256 key: nothing verifiable can be sent, and `jwt_secret` is never used."""
     captured = _capture_http(client_app.app)
     await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
     await login_session(client_app)
+    _record_participant(client_app)
     resp = await client_app.get("/oauth/logout")
     assert resp.status_code == 200, resp.text
     assert captured == []
+    assert "no RS256 signing key" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -338,7 +340,7 @@ async def test_backchannel_logout_skipped_without_rs256_key(client_app):
     [["127.0.0.1"], ["10.0.0.5"], ["169.254.169.254"], ["::1"], ["93.184.216.34", "192.168.1.9"]],
 )
 async def test_backchannel_logout_skips_targets_resolving_to_non_public_addresses(
-    rsa_pem, monkeypatch, answers
+    rsa_pem, monkeypatch, caplog, answers
 ):
     async def resolve(host: str, port: int) -> list[str]:
         return answers
@@ -348,26 +350,30 @@ async def test_backchannel_logout_skips_targets_resolving_to_non_public_addresse
         captured = _capture_http(client_app.app)
         await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await client_app.get("/oauth/logout")
         assert resp.status_code == 200, resp.text
         assert captured == []
+        assert "unacceptable target" in caplog.text
 
 
 @pytest.mark.parametrize(
     "uri", ["http://rp.example/bc", "https://127.0.0.1/bc", "https://10.0.0.5/bc"]
 )
-async def test_backchannel_logout_skips_stored_rows_with_unacceptable_uris(rsa_pem, uri):
+async def test_backchannel_logout_skips_stored_rows_with_unacceptable_uris(rsa_pem, caplog, uri):
     async with _rs256_app(rsa_pem) as client_app:
         captured = _capture_http(client_app.app)
         await reseed_client(client_app, backchannel_logout_uri=uri)
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await client_app.get("/oauth/logout")
         assert resp.status_code == 200, resp.text
         assert captured == []
+        assert "unacceptable target" in caplog.text
 
 
 async def test_backchannel_logout_stalled_dns_lookup_releases_slot_without_sending(
-    rsa_pem, monkeypatch
+    rsa_pem, monkeypatch, caplog
 ):
     async def stalled(host: str, port: int) -> list[str]:
         await asyncio.sleep(3600)
@@ -383,9 +389,11 @@ async def test_backchannel_logout_stalled_dns_lookup_releases_slot_without_sendi
         )
         await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await asyncio.wait_for(client_app.get("/oauth/logout"), timeout=5)
         assert resp.status_code == 200, resp.text
         assert captured == []
+        assert "unacceptable target" in caplog.text
 
 
 async def test_backchannel_logout_requests_do_not_share_connections_across_hostnames(rsa_pem):
@@ -421,12 +429,24 @@ async def test_backchannel_logout_uri_rejects_private_targets():
 
 
 async def test_backchannel_logout_delivers_to_multiple_clients_concurrently(rsa_pem):
+    """The receivers answer only once both requests are in."""
     async with _rs256_app(rsa_pem) as client_app:
         await _deliver_to_multiple_clients(client_app)
 
 
 async def _deliver_to_multiple_clients(client_app):
-    captured = _capture_http(client_app.app)
+    captured: list[httpx.Request] = []
+    both_arrived = asyncio.Barrier(2)
+
+    async def receive(request: httpx.Request) -> httpx.Response:
+        async with asyncio.timeout(2):
+            await both_arrived.wait()
+        captured.append(request)
+        return httpx.Response(200)
+
+    client_app.app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(receive), timeout=10
+    )
 
     await reseed_client(
         client_app,
@@ -458,48 +478,32 @@ async def _deliver_to_multiple_clients(client_app):
     return captured
 
 
-async def test_anon_sid_does_not_dispatch_backchannel(client_app):
-    captured: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200)
-
-    client_app.app.state.http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=10
-    )
-    await reseed_client(
-        client_app,
-        backchannel_logout_uri="https://rp.example/bc",
-        backchannel_logout_session_required=True,
-    )
-
-    resp = await client_app.get("/oauth/logout", params={"sid": "anything"})
-    assert resp.status_code == 200, resp.text
-    assert captured == []
+async def test_anon_sid_does_not_dispatch_backchannel(rsa_pem):
+    async with _rs256_app(rsa_pem) as client_app:
+        captured = _capture_http(client_app.app)
+        await reseed_client(
+            client_app,
+            backchannel_logout_uri="https://rp.example/bc",
+            backchannel_logout_session_required=True,
+        )
+        resp = await client_app.get("/oauth/logout", params={"sid": "anything"})
+        assert resp.status_code == 200, resp.text
+        assert captured == []
 
 
-async def test_hint_without_session_does_not_dispatch_backchannel(client_app):
-    captured: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200)
-
-    client_app.app.state.http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=10
-    )
-    await reseed_client(
-        client_app,
-        backchannel_logout_uri="https://rp.example/bc",
-        backchannel_logout_session_required=False,
-    )
-
-    resp = await client_app.get(
-        "/oauth/logout", params={"id_token_hint": _id_token_hint(sub="u1", aud="client1")}
-    )
-    assert resp.status_code == 200, resp.text
-    assert captured == []
+async def test_hint_without_session_does_not_dispatch_backchannel(rsa_pem):
+    async with _rs256_app(rsa_pem) as client_app:
+        captured = _capture_http(client_app.app)
+        await reseed_client(
+            client_app,
+            backchannel_logout_uri="https://rp.example/bc",
+            backchannel_logout_session_required=False,
+        )
+        resp = await client_app.get(
+            "/oauth/logout", params={"id_token_hint": _id_token_hint(sub="u1", aud="client1")}
+        )
+        assert resp.status_code == 200, resp.text
+        assert captured == []
 
 
 # ---------------------------------------------------------------------------

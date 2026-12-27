@@ -277,20 +277,28 @@ async def _dispatch_backchannel_logout(
         pass
 
 
-async def _dispatch_backchannel_logout_bounded(
-    semaphore: asyncio.Semaphore,
+async def _notify_clients(
+    clients: list[Client],
     http_client: httpx.AsyncClient,
-    client: Client,
     config,
     keyset: KeySet | None,
-    sub: str | None,
+    sub: str,
     sid: str | None,
-    allow_insecure_loopback: bool = False,
+    allow_insecure_loopback: bool,
 ) -> None:
-    async with semaphore:
-        await _dispatch_backchannel_logout(
-            http_client, client, config, keyset, sub, sid, allow_insecure_loopback
-        )
+    """Send every logout token, `_BACKCHANNEL_CONCURRENCY` at a time. This is
+    one background task, because several of them run one after another and a
+    slow RP would then hold up the next."""
+    semaphore = asyncio.Semaphore(_BACKCHANNEL_CONCURRENCY)
+
+    async def send(client: Client) -> None:
+        token_sid = sid if client.backchannel_logout_session_required and sid else None
+        async with semaphore:
+            await _dispatch_backchannel_logout(
+                http_client, client, config, keyset, sub, token_sid, allow_insecure_loopback
+            )
+
+    await asyncio.gather(*(send(c) for c in clients if c.backchannel_logout_uri))
 
 
 def _redirect_script(url: str) -> str:
@@ -455,24 +463,16 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     # response is sent (bounded concurrency), so slow RPs never hold up the
     # caller. The loopback `http://` exception is conformance-mode only. ---
     if session_user is not None:
-        allow_insecure_loopback = getattr(request.app.state, "conformance", None) is not None
-        http_client = request.app.state.http_client
-        semaphore = asyncio.Semaphore(_BACKCHANNEL_CONCURRENCY)
-        for client in clients:
-            if not client.backchannel_logout_uri:
-                continue
-            token_sid = sid if client.backchannel_logout_session_required and sid else None
-            background_tasks.add_task(
-                _dispatch_backchannel_logout_bounded,
-                semaphore,
-                http_client,
-                client,
-                config,
-                keyset,
-                session_user,
-                token_sid,
-                allow_insecure_loopback=allow_insecure_loopback,
-            )
+        background_tasks.add_task(
+            _notify_clients,
+            clients,
+            request.app.state.http_client,
+            config,
+            keyset,
+            session_user,
+            sid,
+            getattr(request.app.state, "conformance", None) is not None,
+        )
 
     # --- 5. Front-channel logout: participating clients that subscribe. When
     # a post_logout_redirect_uri is present the initiating RP is driving the
