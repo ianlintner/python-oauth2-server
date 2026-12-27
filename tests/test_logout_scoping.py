@@ -58,7 +58,8 @@ async def test_login_stamps_a_session_id_and_empty_participants(client_app):
 
 async def test_id_token_and_logout_token_share_the_session_sid(rsa_pem):
     """BCL-2.2-sid-when-session-required: the ID token the RP receives and
-    the logout token it is sent must carry the same `sid`."""
+    the logout token it is sent must carry the same `sid` (the issued ID token
+    itself is presented as the hint)."""
     async with _rs256_app(rsa_pem) as client_app:
         captured = _capture_http(client_app.app)
         await reseed_client(
@@ -69,20 +70,40 @@ async def test_id_token_and_logout_token_share_the_session_sid(rsa_pem):
         resp, _code = await run_code_flow(client_app, scope="openid")
         assert resp.status_code == 200, resp.text
         sid = _sid_cookie(client_app)
-        id_claims = jwt.decode(
-            resp.json()["id_token"], options={"verify_signature": False, "verify_aud": False}
-        )
+        id_token = resp.json()["id_token"]
+        id_claims = jwt.decode(id_token, options={"verify_signature": False, "verify_aud": False})
         assert id_claims["sid"] == sid
 
-        logout_resp = await client_app.get(
-            "/oauth/logout", params={"id_token_hint": _id_token_hint(sub="u1", aud="client1")}
-        )
+        logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token})
         assert logout_resp.status_code == 200, logout_resp.text
 
         assert len(captured) == 1
         token = captured[0].content.decode().removeprefix("logout_token=")
         logout_claims = jwt.decode(token, options={"verify_signature": False})
         assert logout_claims["sid"] == sid == id_claims["sid"]
+
+
+async def test_refreshed_id_token_keeps_the_session_sid(rsa_pem):
+    """A refresh-minted ID token repeats the `sid` the RP first received."""
+    async with _rs256_app(rsa_pem) as client_app:
+        resp, _code = await run_code_flow(client_app, scope="openid")
+        assert resp.status_code == 200, resp.text
+        first = jwt.decode(resp.json()["id_token"], options={"verify_signature": False})
+        refresh = await client_app.post(
+            "/oauth/token",
+            data={"grant_type": "refresh_token", "refresh_token": resp.json()["refresh_token"]},
+            headers={"Authorization": "Basic " + _basic("client1", "s3cret")},
+        )
+        assert refresh.status_code == 200, refresh.text
+        refreshed = jwt.decode(refresh.json()["id_token"], options={"verify_signature": False})
+        assert first["sid"]
+        assert refreshed["sid"] == first["sid"]
+
+
+def _basic(client_id: str, secret: str) -> str:
+    import base64
+
+    return base64.b64encode(f"{client_id}:{secret}".encode()).decode()
 
 
 # ---------------------------------------------------------------------------
@@ -290,32 +311,36 @@ async def test_record_session_client_is_recorded_by_authorize(rsa_pem):
         assert len(captured) == 1
 
 
-@pytest.mark.parametrize("uri", ["http://127.0.0.1:8099/bc", "http://localhost:8099/bc"])
+@pytest.mark.parametrize("uri", ["/bc", "/bc?tenant=1"])
 async def test_outbound_loopback_override_is_opt_in_only(uri):
     """The loopback `http://` POST is admitted only with the explicit
-    `allow_insecure_loopback=True` flag conformance mode passes."""
+    `allow_insecure_loopback=True` flag conformance mode passes; it goes to a
+    real loopback socket, not the caller's shared client."""
     import httpx
 
     from oauth2_server.services.outbound import OutboundTargetError, post_to_public_https_target
+    from tests.test_conformance_logout import _LOOPBACK_PORT, _LoopbackReceiver
 
-    seen: list[str] = []
+    receiver = _LoopbackReceiver()
+    try:
+        target = f"http://127.0.0.1:{_LOOPBACK_PORT}{uri}"
 
-    def handler(request):
-        seen.append(str(request.url))
-        return httpx.Response(200)
+        def handler(request):  # pragma: no cover - must never be reached
+            raise AssertionError(f"unexpected outbound POST to {request.url}")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        with pytest.raises(OutboundTargetError):
-            await post_to_public_https_target(
-                http_client, uri, content="logout_token=x", headers={}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            with pytest.raises(OutboundTargetError):
+                await post_to_public_https_target(
+                    http_client, target, content="logout_token=x", headers={}
+                )
+            resp = await post_to_public_https_target(
+                http_client,
+                target,
+                content="logout_token=x",
+                headers={},
+                allow_insecure_loopback=True,
             )
-        assert seen == []
-        resp = await post_to_public_https_target(
-            http_client,
-            uri,
-            content="logout_token=x",
-            headers={},
-            allow_insecure_loopback=True,
-        )
         assert resp.status_code == 200
-        assert seen == [uri]
+        assert receiver.bodies == ["logout_token=x"]
+    finally:
+        receiver.close()

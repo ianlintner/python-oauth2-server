@@ -46,7 +46,16 @@ _BACKCHANNEL_CONCURRENCY = 5
 
 
 class _InvalidHint(Exception):
-    """Raised internally when `id_token_hint` fails to decode/verify."""
+    """Raised internally when `id_token_hint` fails to decode/verify or is
+    not an ID token (an access, refresh or logout token signed with the same
+    key is not a hint)."""
+
+
+# JOSE `typ` headers this server sets on non-ID-token JWTs it signs with the
+# same keys; a hint carrying one of these is never an ID token.
+_NON_ID_TOKEN_TYPES = frozenset({"at+jwt", "logout+jwt", "token-introspection+jwt", "dpop+jwt"})
+_LOGIN_EVENT = "http://schemas.openid.net/event/backchannel-logout"
+_LOGOUT_TOKEN_TYP = "logout+jwt"
 
 
 def _error(description: str, status: int = 400) -> JSONResponse:
@@ -102,10 +111,17 @@ def _decode_hint(id_token_hint: str, config, keyset: KeySet | None) -> dict:
     except jwt.PyJWTError as exc:
         raise _InvalidHint from exc
 
+    # An `id_token_hint` MUST be an ID token (RP-Initiated Logout §2): an
+    # access, introspection or logout token signed with the same key (the
+    # server stamps a distinct `typ` on each) is rejected before verification.
+    token_typ = header.get("typ")
+    if isinstance(token_typ, str) and token_typ.lower() in _NON_ID_TOKEN_TYPES:
+        raise _InvalidHint
+
     alg = header.get("alg")
     if alg == "HS256":
         try:
-            return jwt.decode(
+            claims = jwt.decode(
                 id_token_hint,
                 config.jwt_secret,
                 algorithms=["HS256"],
@@ -114,6 +130,7 @@ def _decode_hint(id_token_hint: str, config, keyset: KeySet | None) -> dict:
             )
         except jwt.PyJWTError as exc:
             raise _InvalidHint from exc
+        return _require_id_token_claims(claims)
 
     if alg != "RS256":
         raise _InvalidHint
@@ -129,17 +146,37 @@ def _decode_hint(id_token_hint: str, config, keyset: KeySet | None) -> dict:
             last_error = exc
             continue
         try:
-            return jwt.decode(
+            claims = jwt.decode(
                 id_token_hint,
                 public_key,
                 algorithms=["RS256"],
                 issuer=config.issuer,
                 options={"verify_aud": False},
             )
+            return _require_id_token_claims(claims)
         except jwt.PyJWTError as exc:
             last_error = exc
 
     raise _InvalidHint from last_error
+
+
+def _require_id_token_claims(claims: dict) -> dict:
+    """Reject a verified JWT that is not an ID token. A back-channel logout
+    token carries the `events` claim (and no `sub` when only `sid` is sent);
+    an ID token has a string `sub` and an `aud` (string/list) and no events."""
+    events = claims.get("events")
+    if isinstance(events, dict) and _LOGIN_EVENT in events:
+        raise _InvalidHint
+    sub = claims.get("sub")
+    aud = claims.get("aud")
+    aud_ok = (
+        isinstance(aud, str)
+        and bool(aud)
+        or (isinstance(aud, list) and any(isinstance(a, str) for a in aud))
+    )
+    if not (isinstance(sub, str) and sub) or not aud_ok:
+        raise _InvalidHint
+    return claims
 
 
 def _extract_audiences(claims: dict) -> list[str]:
@@ -278,9 +315,13 @@ def _render_frontchannel_page(
 ) -> str:
     iframes = []
     for client in clients:
-        src = f"{client.frontchannel_logout_uri}?iss={quote(issuer, safe='')}"
-        if client.frontchannel_logout_session_required and sid:
-            src += f"&sid={quote(sid, safe='')}"
+        # Front-Channel Logout §2: `iss` and `sid` are sent together or not
+        # at all (no `iss` alone), and any query string already registered
+        # on `frontchannel_logout_uri` is preserved.
+        src = client.frontchannel_logout_uri
+        if sid:
+            sep = "&" if "?" in src else "?"
+            src += f"{sep}iss={quote(issuer, safe='')}&sid={quote(sid, safe='')}"
         iframes.append(
             f'<iframe src="{html.escape(src, quote=True)}" style="display:none" '
             'sandbox="allow-scripts allow-same-origin"></iframe>'
@@ -318,7 +359,9 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     participating_ids: set[str] = set(session_client_ids(request))
 
     hint_sub: str | None = None
+    hint_sid: str | None = None
     hint_clients: list[Client] = []
+    hint_present = bool(id_token_hint)
 
     # --- 1. id_token_hint: decode, aud check, identify the requesting client ---
     if id_token_hint:
@@ -339,6 +382,9 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
         claim_sub = claims.get("sub")
         if isinstance(claim_sub, str) and claim_sub:
             hint_sub = claim_sub
+        claim_sid = claims.get("sid")
+        if isinstance(claim_sid, str) and claim_sid:
+            hint_sid = claim_sid
 
     # A validated hint for the caller's OWN session is itself proof of
     # participation: in a conformance run (and in any client that drives
@@ -346,7 +392,18 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     # `session_clients` entry that `/oauth/authorize` would have added, so
     # the hinted clients are unioned in. A hint for some other user adds
     # nothing — it cannot attach clients to a session it does not own.
-    if session_user is not None and hint_sub == session_user:
+    #
+    # A hint that carries a `sid` must name the current `session_id`: an ID
+    # token from an older session of the same user may still name the
+    # redirect (below), but it adds no RP to `participating_ids` and revokes
+    # nothing (RP-Initiated Logout §2: a hint from another session is not
+    # proof of this one).
+    hint_matches_session = (
+        session_user is not None
+        and hint_sub == session_user
+        and (hint_sid is None or hint_sid == sid)
+    )
+    if hint_matches_session:
         participating_ids |= {c.client_id for c in hint_clients}
 
     # --- participating RPs (D2.5): clients that asked for a code in this
@@ -386,7 +443,7 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
         redirect_url = _append_state(post_logout_redirect_uri, state)
 
     # --- 2. Revoke only for a hint that matches the caller's own session ---
-    if session_user is not None and hint_sub == session_user:
+    if hint_matches_session:
         await storage.revoke_tokens_by_user_id(session_user)
 
     # --- 3. Always purge the browser session, hint or not ---

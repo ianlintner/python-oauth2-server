@@ -24,7 +24,7 @@ from oauth2_server.services.client_assertion import (
 from oauth2_server.services.credential_storage import verify_client_secret
 from oauth2_server.services.events_bus import EventBus, emit_event
 from oauth2_server.services.jwks_cache import JwksCache, resolve_client_jwks
-from oauth2_server.services.outbound import is_public_address
+from oauth2_server.services.outbound import is_loopback_http_uri, is_public_address
 from oauth2_server.storage.base import Storage
 
 logger = logging.getLogger(__name__)
@@ -272,23 +272,11 @@ BACKCHANNEL_LOGOUT_URI_ERROR = (
 )
 
 # Conformance-only loopback exception (D4): the contract's logout receiver is
-# `http://127.0.0.1:<port>/...`, so conformance seed loading (only) also
-# accepts a plaintext loopback host with no embedded userinfo.
-_LOOPBACK_LOGOUT_HOSTS = ("127.0.0.1", "localhost", "::1")
-
-
-def _is_loopback_logout_http(uri: str) -> bool:
-    """An `http` URL on a literal loopback host, without userinfo or fragment."""
-    try:
-        parsed = urlparse(uri)
-        port = parsed.port
-    except ValueError:
-        return False
-    if parsed.scheme != "http" or not parsed.netloc or parsed.fragment or uri.endswith("#"):
-        return False
-    if parsed.username or parsed.password or (port is None and parsed.netloc.endswith(":")):
-        return False
-    return parsed.hostname in _LOOPBACK_LOGOUT_HOSTS
+# `http://127.0.0.1:<port>/...`. The one validation rule lives in
+# `services/outbound.py::is_loopback_http_uri` and is shared by seed intake
+# and the outbound dispatch: a plaintext loopback literal host, no embedded
+# userinfo and no fragment (a query is allowed — a registered frontchannel
+# URI may already carry one).
 
 
 def is_valid_backchannel_logout_uri(uri: str, *, allow_insecure_loopback: bool = False) -> bool:
@@ -304,7 +292,7 @@ def is_valid_backchannel_logout_uri(uri: str, *, allow_insecure_loopback: bool =
     admitting `http://` on a literal loopback host (the contract's receiver);
     every other caller keeps the strict https + public-host rule.
     """
-    if allow_insecure_loopback and _is_loopback_logout_http(uri):
+    if allow_insecure_loopback and is_loopback_http_uri(uri):
         return True
     # Parse the authority strictly first: an unmatched IPv6 bracket makes
     # `urlparse` raise, and a non-numeric, out-of-range or empty port is only

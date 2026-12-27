@@ -102,6 +102,7 @@ from oauth2_server.services.resource import validate_resource_for_client
 from oauth2_server.sessions import (
     current_acr,
     current_amr,
+    ensure_session_id,
     load_session_user,
     record_session_client,
 )
@@ -849,7 +850,7 @@ async def _issue_authorization_response(
     # `session_id`, stamped on the code so the ID token minted at redemption
     # (or in the hybrid response) carries it (BCL-2.2).
     record_session_client(request, client.client_id)
-    sid = request.session.get("session_id")
+    sid = ensure_session_id(request)
     auth_code = await AuthorizeService(storage, config).issue_code(
         client,
         user_id,

@@ -19,6 +19,26 @@ import httpx
 
 _DEFAULT_PORTS = {"https": 443, "http": 80}
 
+# The loopback hosts the conformance-mode logout receiver can run on (D4).
+# One rule is shared by seed intake (`clients.is_valid_backchannel_logout_uri`)
+# and the outbound dispatch below: a plaintext `http://` URL on a literal
+# loopback host, no embedded userinfo, no fragment.
+LOOPBACK_HTTP_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def is_loopback_http_uri(uri: str) -> bool:
+    """An `http` URL on a literal loopback host, without userinfo or fragment."""
+    try:
+        parsed = urlparse(uri)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "http" or not parsed.netloc or parsed.fragment or uri.endswith("#"):
+        return False
+    if parsed.username or parsed.password or (port is None and parsed.netloc.endswith(":")):
+        return False
+    return parsed.hostname in LOOPBACK_HTTP_HOSTS
+
 
 class OutboundTargetError(Exception):
     """The target URL is not acceptable for an outbound request."""
@@ -120,13 +140,17 @@ async def post_to_public_https_target(
     `allow_insecure_loopback` is passed **only** by the logout route when
     conformance mode is on (D4): it admits a plaintext `http://` URL on a
     literal loopback host (`127.0.0.1` / `localhost` / `::1`, no embedded
-    credentials, no query/fragment), which is where the contract's
-    logout receiver listens. Every other target — and every call with the
-    default `False`, including `allow_insecure_defaults=True` social
-    endpoints — goes through the resolve-then-pin public-address guard.
+    credentials, no fragment — the single rule `clients.is_loopback_http_uri`
+    shared with seed intake), which is where the contract's logout receiver
+    listens. That branch connects through a loopback-only, proxy-disabled
+    transport pinned to the loopback address, so a loopback URI can never be
+    routed elsewhere by environment proxy settings. Every other target — and
+    every call with the default `False`, including `allow_insecure_defaults=
+    True` social endpoints — goes through the resolve-then-pin public-address
+    guard.
     """
-    if allow_insecure_loopback and _is_loopback_http(url):
-        return await http_client.post(url, content=content, headers=headers, follow_redirects=False)
+    if allow_insecure_loopback and is_loopback_http_uri(url):
+        return await _post_loopback(url, content=content, headers=headers)
     pinned_url, pinned_headers, sni_host = await _pinned_url(http_client, url)
     return await http_client.post(
         pinned_url,
@@ -190,15 +214,30 @@ async def post_to_social_endpoint(
 
 
 def _is_loopback_http(url: str) -> bool:
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password:
-        return False
-    if parsed.query or parsed.fragment:
-        return False
-    return parsed.hostname in ("localhost", "127.0.0.1", "::1", "[::1]")
+    """Loopback `http://` target for the social-endpoint helpers below (the
+    one shared loopback rule is defined at the top of this module)."""
+    return is_loopback_http_uri(url)
+
+
+_LOOPBACK_ADDRESS = {"localhost": "127.0.0.1", "127.0.0.1": "127.0.0.1", "::1": "::1"}
+
+
+async def _post_loopback(url: str, *, content: str, headers: dict[str, str]) -> httpx.Response:
+    """POST to a `http://` loopback URL through a loopback-only transport.
+
+    Conformance-mode exception (D4): the contract's logout receiver listens on
+    `http://127.0.0.1:<port>`. This transport ignores environment proxy
+    settings (`trust_env=False`) and pins the local source address to the
+    loopback address the URI names, so the request cannot leave loopback.
+    """
+    if not is_loopback_http_uri(url):
+        raise OutboundTargetError("target is not a loopback http URL")
+    host = urlparse(url).hostname or ""
+    local = _LOOPBACK_ADDRESS[host]
+    async with httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(local_address=local), trust_env=False, timeout=10
+    ) as client:
+        return await client.post(url, content=content, headers=headers, follow_redirects=False)
 
 
 async def stream_from_public_https_target(

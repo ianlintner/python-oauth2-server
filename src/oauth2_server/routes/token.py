@@ -654,6 +654,7 @@ async def token(request: Request) -> JSONResponse:
             cnf=cnf,
             authorization_details=authorization_details,
             resource=auth_code.resource,
+            sid=auth_code.sid,
         )
         request.app.state.metrics.oauth_token_issued_total.inc()
         emit_event(
@@ -818,6 +819,7 @@ async def token(request: Request) -> JSONResponse:
             token_family=family,
             cnf=refresh_cnf,
             audience=issued_audience,
+            sid=old_token.sid,
         )
 
         # Atomic claim: exactly one concurrent request can transition the
@@ -848,6 +850,7 @@ async def token(request: Request) -> JSONResponse:
                     scope,
                     token_response.access_token,
                     keyset,
+                    sid=old_token.sid,
                 )
             except ValueError as exc:
                 logger.error("ID token issuance failed: %r", exc)

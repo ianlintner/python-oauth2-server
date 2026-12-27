@@ -106,6 +106,22 @@ def set_login(
         request.session["amr"] = list(amr)
 
 
+def session_id(request: Request) -> str | None:
+    """The login session's `session_id` (`sid`), if it has one."""
+    value = request.session.get("session_id")
+    return value if isinstance(value, str) and value else None
+
+
+def ensure_session_id(request: Request) -> str:
+    """The session's `session_id`, minted on first use. A cookie issued
+    before `session_id` existed gets one the first time an app signs in."""
+    current = session_id(request)
+    if current is None:
+        current = secrets.token_urlsafe(24)
+        request.session["session_id"] = current
+    return current
+
+
 def session_client_ids(request: Request) -> list[str]:
     """The client_ids that asked for an authorization code in this browser
     session, oldest-first. A cookie that is not a list of strings reads as

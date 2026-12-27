@@ -215,6 +215,9 @@ class Token(BaseModel):
     # token they used to be salvaged from is no longer stored.
     cnf: str = ""
     audience: str = ""
+    # The browser login session's `sid` (OIDC Back-Channel Logout 1.0 §2.4),
+    # carried forward so an ID token minted on refresh keeps the same `sid`.
+    sid: str | None = None
 
     def access_token_digest(self) -> str:
         """The stored access-token digest (never the token itself)."""

@@ -34,6 +34,7 @@ class TokenService:
         act: dict | None = None,
         resource: str | None = None,
         audience: list[str] | None = None,
+        sid: str | None = None,
     ) -> TokenResponse:
         """Issue an access (+ optional refresh) token.
 
@@ -75,6 +76,10 @@ class TokenService:
         Its one caller is the refresh grant (divergence 60), which carries
         the audience set the grant was originally issued for forward when the
         refresh request names no `resource` of its own.
+
+        `sid` is the browser login session id (OIDC Back-Channel Logout 1.0
+        §2.4) the grant was authorized under; it is persisted on the `Token`
+        row so a refreshed ID token keeps the same `sid` the RP received.
         """
         config = self._config
         subject = user_id or client.client_id
@@ -136,6 +141,7 @@ class TokenService:
             user_id=user_id,
             expires_at=expires_at,
             token_family=token_family,
+            sid=sid,
         )
         await self._storage.save_token(token)
 
