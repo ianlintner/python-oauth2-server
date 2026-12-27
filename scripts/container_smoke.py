@@ -40,8 +40,8 @@ def smoke_wheel(wheel, env):
     pattern = re.compile(r"oauth2_server/storage/sql_migrations/V(\d+)__[^/]+\.sql")
     with zipfile.ZipFile(wheel) as archive:
         versions = [int(m[1]) for name in archive.namelist() if (m := pattern.fullmatch(name))]
-        if sorted(versions) != list(range(1, 29)):
-            raise RuntimeError(f"expected V1..V28 in wheel, found {sorted(versions)}")
+        if sorted(versions) != list(range(1, 30)):
+            raise RuntimeError(f"expected V1..V29 in wheel, found {sorted(versions)}")
     with tempfile.TemporaryDirectory() as tmp:
         python = Path(tmp) / "venv/bin/python"
         subprocess.run(["uv", "venv", "--python", "3.12", "venv"], cwd=tmp, check=True)
