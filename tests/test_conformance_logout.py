@@ -160,24 +160,6 @@ async def test_conformance_mode_posts_logout_token_to_loopback_receiver(monkeypa
         receiver.close()
 
 
-async def test_non_conformance_mode_refuses_loopback_logout_target():
-    """Outside conformance mode the loopback `http://` target stays blocked:
-    the strict SSRF guard is the default, not the exception."""
-    from oauth2_server.services.outbound import OutboundTargetError, post_to_public_https_target
-
-    def handler(request):  # pragma: no cover - must never be reached
-        raise AssertionError(f"unexpected outbound POST to {request.url}")
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        with pytest.raises(OutboundTargetError):
-            await post_to_public_https_target(
-                http_client,
-                "http://127.0.0.1:8099/backchannel-logout",
-                content="logout_token=x",
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-
-
 async def test_loopback_post_ignores_env_proxy(monkeypatch):
     """The conformant loopback POST uses a proxy-disabled transport pinned to
     loopback: an HTTP(S)_PROXY in the environment cannot divert it elsewhere."""

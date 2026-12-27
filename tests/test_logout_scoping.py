@@ -10,6 +10,7 @@ coverage plus the session helpers (`_session_cookie`, `_sid_cookie`,
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import jwt
 import pytest
@@ -22,13 +23,17 @@ from oauth2_server.sessions import (
     record_session_client,
 )
 from tests.helpers import login_session, reseed_client, seed_client
+from tests.test_introspection import post_introspect
 from tests.test_logout import (
+    ISSUER,
+    JWT_SECRET,
     _capture_http,
     _id_token_hint,
     _record_participant,
     _rs256_app,
     _session_cookie,
     _sid_cookie,
+    _write_session_cookie,
 )
 from tests.test_token_endpoint import run_code_flow
 
@@ -100,6 +105,20 @@ async def test_refreshed_id_token_keeps_the_session_sid(rsa_pem):
         assert refreshed["sid"] == first["sid"]
 
 
+async def test_a_login_from_before_session_ids_gets_one_at_the_first_sign_in(rsa_pem, monkeypatch):
+    async with _rs256_app(rsa_pem) as client_app:
+        await login_session(client_app)
+        signer, data = _session_cookie(client_app)
+        del data["session_id"]
+        _write_session_cookie(client_app, signer, data)
+        # The flow below must reuse that login instead of making a new one.
+        monkeypatch.setattr("tests.test_token_endpoint.login_session", AsyncMock())
+
+        resp, _code = await run_code_flow(client_app, scope="openid")
+        claims = jwt.decode(resp.json()["id_token"], options={"verify_signature": False})
+        assert claims["sid"] == _sid_cookie(client_app)
+
+
 def _basic(client_id: str, secret: str) -> str:
     import base64
 
@@ -139,6 +158,29 @@ async def test_logout_notifies_only_participating_clients(rsa_pem):
         assert [req.headers["host"] for req in captured] == ["rp1.example"]
 
 
+async def test_logout_outside_conformance_mode_never_posts_to_loopback(rsa_pem):
+    """A stored loopback `http://` target gets nothing; the other app of the
+    same session is told as usual."""
+    from tests.test_conformance_logout import _LOOPBACK_PORT, _LoopbackReceiver
+
+    receiver = _LoopbackReceiver()
+    try:
+        async with _rs256_app(rsa_pem) as client_app:
+            captured = _capture_http(client_app.app)
+            await _seed_two_backchannel_clients(client_app)
+            loopback = f"http://127.0.0.1:{_LOOPBACK_PORT}/bc"
+            await reseed_client(client_app, backchannel_logout_uri=loopback)
+            await login_session(client_app)
+            _record_participant(client_app, "client1")
+            _record_participant(client_app, "client2")
+            resp = await client_app.get("/oauth/logout")
+            assert resp.status_code == 200, resp.text
+        assert [req.headers["host"] for req in captured] == ["rp2.example"]
+        assert receiver.bodies == []
+    finally:
+        receiver.close()
+
+
 async def test_logout_with_hint_and_empty_participants_notifies_the_hinted_client(rsa_pem):
     """Conformance runner cookies: `/oauth/logout` arrives with an empty
     `session_clients` but a hint for the caller's own session — the hinted
@@ -155,6 +197,31 @@ async def test_logout_with_hint_and_empty_participants_notifies_the_hinted_clien
         )
         assert resp.status_code == 200, resp.text
         assert [req.headers["host"] for req in captured] == ["rp1.example"]
+
+
+@pytest.mark.parametrize("current", [True, False])
+async def test_only_a_hint_of_this_session_adds_a_client_and_revokes(rsa_pem, current):
+    """client1 signed in here and is told either way. The hint names client2:
+    with this session's `sid`, client2 is told too and the user's tokens are
+    revoked; with the `sid` of an older login, neither happens."""
+    async with _rs256_app(rsa_pem) as client_app:
+        captured = _capture_http(client_app.app)
+        await _seed_two_backchannel_clients(client_app)
+        resp, _code = await run_code_flow(client_app, scope="openid")
+        assert resp.status_code == 200, resp.text
+        sid = _sid_cookie(client_app)
+        claims = {"iss": ISSUER, "sub": "u1", "aud": "client2", "iat": 0, "exp": 9999999999}
+        hint = jwt.encode(
+            claims | {"sid": sid if current else "older-login"}, JWT_SECRET, algorithm="HS256"
+        )
+
+        logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": hint})
+        assert logout_resp.status_code == 200, logout_resp.text
+
+        told = sorted(req.headers["host"] for req in captured)
+        assert told == (["rp1.example", "rp2.example"] if current else ["rp1.example"])
+        token = await post_introspect(client_app, resp.json()["access_token"])
+        assert token.json()["active"] is not current
 
 
 # ---------------------------------------------------------------------------

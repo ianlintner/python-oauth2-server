@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import json
+from types import SimpleNamespace
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -60,14 +63,19 @@ def _record_participant(client, client_id: str = "client1") -> None:
     `/oauth/authorize` does this for every real authorization; these logout
     tests drive `/oauth/logout` directly, so they set it the same way.
     """
-    import base64
-
     signer, data = _session_cookie(client)
     ids = list(data.get("session_clients") or [])
     if client_id in ids:
         ids.remove(client_id)
     ids.append(client_id)
     data["session_clients"] = ids
+    _write_session_cookie(client, signer, data)
+
+
+def _write_session_cookie(client, signer, data: dict) -> None:
+    """Make `data` the one session cookie the client carries."""
+    import base64
+
     encoded = base64.b64encode(json.dumps(data).encode())
     cookie = signer.sign(encoded).decode()
     # Replace every stored copy — the authorize response re-sets the cookie
@@ -592,50 +600,6 @@ async def test_logout_hint_must_be_an_id_token(client_app):
         assert resp.status_code == 400, f"{name}: {resp.text}"
 
 
-async def test_logout_hint_with_mismatched_sid_adds_no_client_and_revokes_nothing(client_app):
-    """An ID token from an older session of the same user carries a `sid`
-    that is not the current `session_id`: it may still name the redirect,
-    but adds no RP to `session_clients` and revokes nothing."""
-    captured: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200)
-
-    resp, _code = await run_code_flow(client_app, scope="openid")
-    assert resp.status_code == 200, resp.text
-    access_token = resp.json()["access_token"]
-    issued = resp.json()["id_token"]
-    current_sid = jwt.decode(issued, options={"verify_signature": False})["sid"]
-
-    await reseed_client(
-        client_app,
-        backchannel_logout_uri="https://rp.example/bc",
-        backchannel_logout_session_required=False,
-    )
-    client_app.app.state.http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=10
-    )
-    stale = jwt.encode(
-        {
-            "iss": ISSUER,
-            "sub": "u1",
-            "aud": "client1",
-            "exp": 9999999999,
-            "iat": 0,
-            "sid": current_sid + "-old",
-        },
-        JWT_SECRET,
-        algorithm="HS256",
-    )
-    logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": stale})
-    assert logout_resp.status_code == 200, logout_resp.text
-    assert captured == []
-
-    introspect_resp = await post_introspect(client_app, access_token)
-    assert introspect_resp.json()["active"] is True
-
-
 # ---------------------------------------------------------------------------
 # GET /oauth/check_session
 # ---------------------------------------------------------------------------
@@ -654,6 +618,28 @@ async def test_check_session_iframe_returns_html(client_app):
 # `mod tests`: redirect_url_is_json_encoded_not_raw /
 # redirect_url_does_not_allow_script_breakout / no_redirect_script_when_absent)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("uri", "sid", "src"),
+    [
+        (
+            "https://rp.example/fc",
+            "s1",
+            f"https://rp.example/fc?iss={quote(ISSUER, safe='')}&sid=s1",
+        ),
+        (
+            "https://rp.example/fc?app=1",
+            "s1",
+            f"https://rp.example/fc?app=1&iss={quote(ISSUER, safe='')}&sid=s1",
+        ),
+        ("https://rp.example/fc?app=1", None, "https://rp.example/fc?app=1"),
+    ],
+)
+def test_frontchannel_iframe_keeps_the_query_and_sends_iss_and_sid_together(uri, sid, src):
+    client = SimpleNamespace(frontchannel_logout_uri=uri)
+    page = logout._render_frontchannel_page([client], ISSUER, sid, None)
+    assert f'<iframe src="{html.escape(src, quote=True)}"' in page
 
 
 def test_frontchannel_redirect_url_is_json_encoded():

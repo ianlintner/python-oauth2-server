@@ -54,8 +54,6 @@ class _InvalidHint(Exception):
 # JOSE `typ` headers this server sets on non-ID-token JWTs it signs with the
 # same keys; a hint carrying one of these is never an ID token.
 _NON_ID_TOKEN_TYPES = frozenset({"at+jwt", "logout+jwt", "token-introspection+jwt", "dpop+jwt"})
-_LOGIN_EVENT = "http://schemas.openid.net/event/backchannel-logout"
-_LOGOUT_TOKEN_TYP = "logout+jwt"
 
 
 def _error(description: str, status: int = 400) -> JSONResponse:
@@ -165,7 +163,7 @@ def _require_id_token_claims(claims: dict) -> dict:
     token carries the `events` claim (and no `sub` when only `sid` is sent);
     an ID token has a string `sub` and an `aud` (string/list) and no events."""
     events = claims.get("events")
-    if isinstance(events, dict) and _LOGIN_EVENT in events:
+    if isinstance(events, dict) and _BACKCHANNEL_EVENT in events:
         raise _InvalidHint
     sub = claims.get("sub")
     aud = claims.get("aud")
