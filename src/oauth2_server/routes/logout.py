@@ -393,22 +393,16 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
         if isinstance(claim_sid, str) and claim_sid:
             hint_sid = claim_sid
 
-    # A validated hint for the caller's OWN session is itself proof of
-    # participation: in a conformance run (and in any client that drives
-    # logout from a fresh cookie jar) the session cookie never carried the
-    # `session_clients` entry that `/oauth/authorize` would have added, so
-    # the hinted clients are unioned in. A hint for some other user adds
-    # nothing — it cannot attach clients to a session it does not own.
-    #
-    # A hint that carries a `sid` must name the current `session_id`: an ID
-    # token from an older session of the same user may still name the
-    # redirect (below), but it adds no RP to `participating_ids` and revokes
-    # nothing (RP-Initiated Logout §2: a hint from another session is not
-    # proof of this one).
+    # A hint that carries the `sid` of this session is proof that its client
+    # takes part, even when the cookie does not list it: the conformance runner
+    # replays the cookie from before `/oauth/authorize`. Any other hint, from an
+    # older login or without a `sid` (the device grant has no browser session),
+    # may still name the redirect below, but it adds no RP and revokes nothing.
     hint_matches_session = (
         session_user is not None
         and hint_sub == session_user
-        and (hint_sid is None or hint_sid == sid)
+        and hint_sid is not None
+        and hint_sid == sid
     )
     if hint_matches_session:
         participating_ids |= {c.client_id for c in hint_clients}

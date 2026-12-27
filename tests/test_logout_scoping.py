@@ -25,8 +25,6 @@ from oauth2_server.sessions import (
 from tests.helpers import login_session, reseed_client, seed_client
 from tests.test_introspection import post_introspect
 from tests.test_logout import (
-    ISSUER,
-    JWT_SECRET,
     _capture_http,
     _id_token_hint,
     _record_participant,
@@ -192,28 +190,25 @@ async def test_logout_with_hint_and_empty_participants_notifies_the_hinted_clien
         _, data = _session_cookie(client_app)
         assert data["session_clients"] == []
 
-        resp = await client_app.get(
-            "/oauth/logout", params={"id_token_hint": _id_token_hint(sub="u1", aud="client1")}
-        )
+        hint = _id_token_hint(sub="u1", aud="client1", sid=_sid_cookie(client_app))
+        resp = await client_app.get("/oauth/logout", params={"id_token_hint": hint})
         assert resp.status_code == 200, resp.text
         assert [req.headers["host"] for req in captured] == ["rp1.example"]
 
 
-@pytest.mark.parametrize("current", [True, False])
-async def test_only_a_hint_of_this_session_adds_a_client_and_revokes(rsa_pem, current):
+@pytest.mark.parametrize("hint_from", ["this session", "older login", "device grant"])
+async def test_only_a_hint_of_this_session_adds_a_client_and_revokes(rsa_pem, hint_from):
     """client1 signed in here and is told either way. The hint names client2:
     with this session's `sid`, client2 is told too and the user's tokens are
-    revoked; with the `sid` of an older login, neither happens."""
+    revoked. With another `sid`, or with none, neither happens."""
     async with _rs256_app(rsa_pem) as client_app:
         captured = _capture_http(client_app.app)
         await _seed_two_backchannel_clients(client_app)
         resp, _code = await run_code_flow(client_app, scope="openid")
         assert resp.status_code == 200, resp.text
-        sid = _sid_cookie(client_app)
-        claims = {"iss": ISSUER, "sub": "u1", "aud": "client2", "iat": 0, "exp": 9999999999}
-        hint = jwt.encode(
-            claims | {"sid": sid if current else "older-login"}, JWT_SECRET, algorithm="HS256"
-        )
+        current = hint_from == "this session"
+        sids = {"this session": _sid_cookie(client_app), "older login": "older-login"}
+        hint = _id_token_hint(sub="u1", aud="client2", sid=sids.get(hint_from))
 
         logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": hint})
         assert logout_resp.status_code == 200, logout_resp.text

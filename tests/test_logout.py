@@ -86,9 +86,10 @@ def _write_session_cookie(client, signer, data: dict) -> None:
     client.cookies.set("oauth2_session", cookie)
 
 
-def _id_token_hint(*, sub: str, aud: str, exp: int = 9999999999) -> str:
+def _id_token_hint(*, sub: str, aud: str, exp: int = 9999999999, sid: str | None = None) -> str:
+    claims = {"iss": ISSUER, "sub": sub, "aud": aud, "exp": exp, "iat": 0}
     return jwt.encode(
-        {"iss": ISSUER, "sub": sub, "aud": aud, "exp": exp, "iat": 0},
+        claims | ({"sid": sid} if sid else {}),
         JWT_SECRET,
         algorithm="HS256",
     )
@@ -269,7 +270,7 @@ async def test_backchannel_logout_posts_valid_token(rsa_pem):
         )
         await login_session(client_app)
 
-        id_token_hint = _id_token_hint(sub="u1", aud="client1")
+        id_token_hint = _id_token_hint(sub="u1", aud="client1", sid=_sid_cookie(client_app))
         resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
         assert resp.status_code == 200, resp.text
 
@@ -516,7 +517,7 @@ async def test_valid_hint_revokes_users_tokens(client_app):
     assert resp.status_code == 200, resp.text
     access_token = resp.json()["access_token"]
 
-    id_token_hint = _id_token_hint(sub="u1", aud="client1")
+    id_token_hint = _id_token_hint(sub="u1", aud="client1", sid=_sid_cookie(client_app))
     logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
     assert logout_resp.status_code == 200, logout_resp.text
 
@@ -530,9 +531,10 @@ async def test_logout_hint_without_matching_session_does_not_revoke(client_app):
     assert resp.status_code == 200, resp.text
     access_token = resp.json()["access_token"]
 
+    sid = _sid_cookie(client_app)
     # A different browser: no login session.
     client_app.cookies.clear()
-    id_token_hint = _id_token_hint(sub="u1", aud="client1")
+    id_token_hint = _id_token_hint(sub="u1", aud="client1", sid=sid)
     logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
     assert logout_resp.status_code == 200, logout_resp.text
 
@@ -547,7 +549,7 @@ async def test_logout_hint_for_other_user_does_not_revoke(client_app):
     access_token = resp.json()["access_token"]
 
     # Session belongs to u1; the hint names someone else.
-    id_token_hint = _id_token_hint(sub="someone-else", aud="client1")
+    id_token_hint = _id_token_hint(sub="someone-else", aud="client1", sid=_sid_cookie(client_app))
     logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
     assert logout_resp.status_code == 200, logout_resp.text
 
