@@ -12,13 +12,14 @@ so any process holding the shared secret can verify it without shared
 state (unlike `DpopReplayStore` in `services/dpop.py`, which does need
 per-process memory).
 
-**Typed error kinds, not substring matching** — the Rust `enforce_dpop_nonce`
-classifies a verify failure as "stale" vs "forged/malformed" by substring-
-matching the inner error's description text (`"expired"` / `"not yet
-valid"`), flagged as a fragility gotcha in research-dpop.md. This port
-instead raises a typed `DpopNonceError(kind, description)` with
-`kind in {"stale", "invalid"}`, so `enforce_dpop_nonce` below branches on
-the kind directly.
+**Typed error kinds** — the Rust `enforce_dpop_nonce` classifies a verify
+failure as "stale" vs "forged/malformed" by substring-matching the inner
+error's description text (`"expired"` / `"not yet valid"`), flagged as a
+fragility gotcha in research-dpop.md. This port instead raises a typed
+`DpopNonceError(kind, description)` with `kind in {"stale", "invalid"}`;
+RFC 9449 §8 requires that ANY rejection — stale, forged, malformed, wrong
+length, HMAC mismatch — is answered with a fresh `use_dpop_nonce` challenge,
+so both kinds map to the same `use_dpop_nonce` response.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import struct
 
 from fastapi.responses import JSONResponse
 
-from oauth2_server.services.dpop import DpopError, DpopValidated
+from oauth2_server.services.dpop import DpopValidated
 from oauth2_server import clock
 
 logger = logging.getLogger(__name__)
@@ -50,11 +51,11 @@ class DpopNonceError(Exception):
     """Raised by `DpopNonceIssuer.verify` to signal a rejected nonce.
 
     `kind` is `"stale"` for a correctly-signed nonce outside the accepted
-    bucket window (the caller should get a fresh nonce), or `"invalid"` for
-    anything forged or malformed — bad base64, wrong length, or a tag
-    mismatch — which `enforce_dpop_nonce` below must NOT reward with a
-    fresh nonce (research-dpop.md `key_behaviors`: "a tamperer is NOT
-    handed a fresh nonce").
+    bucket window, or `"invalid"` for anything forged or malformed — bad
+    base64, wrong length, or a tag mismatch. Both kinds are surfaced as a
+    `use_dpop_nonce` challenge (RFC 9449 §8: every rejection gets a fresh
+    `DPoP-Nonce`), by `enforce_dpop_nonce` and by `validate_dpop_proof`'s
+    nonce gate.
     """
 
     def __init__(self, kind: str, description: str) -> None:
@@ -140,10 +141,10 @@ def enforce_dpop_nonce(validated: DpopValidated, issuer: DpopNonceIssuer) -> JSO
     Ported from `enforce_dpop_nonce` (dpop.rs lines 124-150), called only
     after `client.dpop_nonce_required` has already been checked by the
     caller. Returns a `use_dpop_nonce` challenge response when the proof
-    has no nonce or a stale one; returns `None` when the nonce is valid;
-    raises `DpopError("invalid_dpop_proof", ...)` when the nonce is forged
-    or malformed — deliberately NOT a `use_dpop_nonce` challenge, so a
-    tamperer is not handed a fresh nonce to keep guessing against.
+    has no nonce, a stale one, or one that is malformed/wrong-length/forged
+    — RFC 9449 §8 requires `400 use_dpop_nonce` + a fresh `DPoP-Nonce`
+    header on ANY rejection, including a forged nonce. Returns `None` when
+    the nonce is valid.
     """
     if validated.nonce is None:
         return use_dpop_nonce_response(issuer, "DPoP proof must include a server-issued nonce")
@@ -151,11 +152,10 @@ def enforce_dpop_nonce(validated: DpopValidated, issuer: DpopNonceIssuer) -> JSO
     try:
         issuer.verify(validated.nonce)
     except DpopNonceError as exc:
-        if exc.kind == "stale":
-            return use_dpop_nonce_response(
-                issuer, "DPoP nonce is expired; retry with a fresh nonce"
-            )
-        raise DpopError("invalid_dpop_proof", exc.description) from exc
+        # RFC 9449 §8: every rejection (missing, stale, malformed/wrong-
+        # length, HMAC mismatch) is a `use_dpop_nonce` challenge carrying a
+        # fresh nonce — never `invalid_dpop_proof`.
+        return use_dpop_nonce_response(issuer, exc.description)
 
     return None
 

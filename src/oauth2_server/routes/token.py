@@ -63,7 +63,7 @@ from oauth2_server.services.dpop import (
 from oauth2_server.services.dpop import (
     read_dpop_header as _read_dpop_header,
 )
-from oauth2_server.services.dpop_nonce import DpopNonceIssuer, enforce_dpop_nonce
+from oauth2_server.services.dpop_nonce import DpopNonceIssuer, use_dpop_nonce_response
 from oauth2_server.services.events_bus import emit_event
 from oauth2_server.services.id_token import mint_id_token
 from oauth2_server.services.jwt_bearer_grant import JWT_BEARER_GRANT, redeem_jwt_bearer_assertion
@@ -319,6 +319,7 @@ def _mint_id_token(
     code: str | None = None,
     claims_selection: ClaimsSelection | None = None,
     sid: str | None = None,
+    auth_time: int | None = None,
 ) -> str:
     """Thin wrapper over `services.id_token.mint_id_token` for this endpoint's
     three grant branches (authorization_code, refresh_token, device_code).
@@ -326,10 +327,11 @@ def _mint_id_token(
     Every token-endpoint id_token hashes an access token into `at_hash`;
     `nonce`/`code` are only supplied on the initial code exchange (OIDC Core
     §12.2 forbids echoing `nonce` on a refreshed id_token, and there is no
-    code to hash on refresh). `acr`/`amr`/`auth_time` are front-channel
-    session facts that the token endpoint has no session to read, so they
-    stay unset here — the authorize endpoint's hybrid branch supplies them.
-    `claims_selection` (divergence 59) is supplied on the authorization_code
+    code to hash on refresh). `auth_time` is the browser login session's
+    authentication time carried on the authorization code
+    (`AuthorizationCode.auth_time`); supplied only on the authorization_code
+    branch, so the redeemed ID token repeats it (OIDC-3.1.2.1-auth-time-claim,
+    D5). `claims_selection` (divergence 59) is supplied on the authorization_code
     branch only: it is derived from the `claims` request stored on the code,
     and there is no stored request to honor on refresh or device_code.
     Raises `ValueError` (caught by all three call sites and turned into a 500
@@ -347,6 +349,7 @@ def _mint_id_token(
         code=code,
         claims_selection=claims_selection,
         sid=sid,
+        auth_time=auth_time,
     )
 
 
@@ -420,6 +423,13 @@ async def token(request: Request) -> JSONResponse:
         return oauth_error(exc.error, exc.description)
 
     dpop_validated: DpopValidated | None = None
+    # RFC 9449 §8 (D6): when nonce enforcement is active for this client, the
+    # nonce is verified INSIDE `validate_dpop_proof` — before the ±300s `iat`
+    # window and before the replay-store insert — so a stale-nonce proof is
+    # answered `use_dpop_nonce`, not `invalid_dpop_proof`. `required_for` is
+    # consulted once here; `nonce_issuer=None` preserves the nonce-OFF path.
+    dpop_nonce_issuer = request.app.state.dpop_nonce_issuer
+    active_nonce_issuer = dpop_nonce_issuer if dpop_nonce_issuer.required_for(client) else None
     if dpop_header is not None:
         try:
             dpop_validated = validate_dpop_proof(
@@ -427,19 +437,12 @@ async def token(request: Request) -> JSONResponse:
                 "POST",
                 config.issuer.rstrip("/") + "/oauth/token",
                 request.app.state.dpop_replay,
+                nonce_issuer=active_nonce_issuer,
             )
         except DpopError as exc:
+            if exc.error == "use_dpop_nonce" and active_nonce_issuer is not None:
+                return use_dpop_nonce_response(active_nonce_issuer, exc.description)
             return oauth_error(exc.error, exc.description)
-
-        if request.app.state.dpop_nonce_issuer.required_for(client):
-            try:
-                nonce_response = enforce_dpop_nonce(
-                    dpop_validated, request.app.state.dpop_nonce_issuer
-                )
-            except DpopError as exc:
-                return oauth_error(exc.error, exc.description)
-            if nonce_response is not None:
-                return nonce_response
 
     # RFC 9449 §6.1 / RFC 8705 §3.1 `cnf` precedence (Rust parity): a valid
     # DPoP proof wins outright; otherwise the token is certificate-bound
@@ -683,6 +686,7 @@ async def token(request: Request) -> JSONResponse:
                         auth_code.claims_request, scope=auth_code.scope
                     ),
                     sid=auth_code.sid,
+                    auth_time=auth_code.auth_time,
                 )
             except ValueError as exc:
                 logger.error("ID token issuance failed: %r", exc)

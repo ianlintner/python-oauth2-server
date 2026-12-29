@@ -26,6 +26,7 @@ from tests.helpers import (
 SECRET = "unit-test-secret-not-for-production-0123456789abcdef"
 ISSUER = "http://localhost:8080"
 TOKEN_URL = f"{ISSUER}/oauth/token"
+INTROSPECT_URL = f"{ISSUER}/oauth/introspect"
 USERINFO_URL = f"{ISSUER}/oauth/userinfo"
 REDIRECT = "https://client.example/callback"
 
@@ -412,3 +413,66 @@ async def test_nonce_mode_resets_on_restart(conformance_env):
     async with app2.router.lifespan_context(app2), _http(app2) as client:
         proof, _ = make_dpop_proof(TOKEN_URL, "POST")
         assert (await _cc(client, proof)).status_code == 200
+
+
+# -- D5 / D6 conformance checks: auth_time, introspection token_type, stale-nonce -
+
+
+async def test_code_redeem_id_token_carries_session_auth_time(conformance_env):
+    import jwt
+
+    app = build()
+    async with app.router.lifespan_context(app), _http(app) as client:
+        before = int(time.time())
+        code = await _code(client)
+        resp = await client.post(
+            "/oauth/token", data=_exchange_form(code), headers={"authorization": BASIC}
+        )
+        assert resp.status_code == 200, resp.text
+        claims = jwt.decode(resp.json()["id_token"], options={"verify_signature": False})
+        # `auth_time` repeats the session auth time on the redemption ID token (D5).
+        assert "auth_time" in claims
+        assert before - 2 <= claims["auth_time"] <= before + 2
+
+
+async def test_introspection_reports_dpop_token_type_for_dpop_bound_token(conformance_env):
+    app = build()
+    key = generate_dpop_key()
+    async with app.router.lifespan_context(app), _http(app) as client:
+        code = await _code(client)
+        proof, _ = make_dpop_proof(TOKEN_URL, "POST", key)
+        issued = await client.post(
+            "/oauth/token",
+            data=_exchange_form(code),
+            headers={"authorization": BASIC, "dpop": proof},
+        )
+        assert issued.status_code == 200, issued.text
+        token = issued.json()["access_token"]
+        intro_proof, _ = make_dpop_proof(INTROSPECT_URL, "POST", key)
+        disclosed = await client.post(
+            "/oauth/introspect",
+            data={"token": token},
+            headers={"authorization": BASIC, "DPoP": intro_proof},
+        )
+        assert disclosed.json()["token_type"] == "DPoP"
+
+
+async def test_stale_nonce_with_nonce_mode_on_returns_use_dpop_nonce(conformance_env):
+    app = build()
+    key = generate_dpop_key()
+    async with app.router.lifespan_context(app), _http(app) as client:
+        await client.post("/conformance/dpop-nonce", json={"required": True})
+        bootstrap, _ = make_dpop_proof(TOKEN_URL, "POST", key)
+        challenge = await _cc(client, bootstrap)
+        assert challenge.status_code == 400
+        assert challenge.json()["error"] == "use_dpop_nonce"
+        nonce = challenge.headers["dpop-nonce"]
+
+        # Advance the clock +3600s so nonce bucket and ±300s iat both go stale;
+        # with nonce mode ON the nonce decides: 400 `use_dpop_nonce` + fresh header.
+        await client.post("/conformance/clock", json={"advance_seconds": 3600})
+        stale, _ = make_dpop_proof(TOKEN_URL, "POST", key, nonce=nonce, iat=time.time())
+        resp = await _cc(client, stale)
+        assert resp.status_code == 400
+        assert resp.json()["error"] == "use_dpop_nonce"
+        assert "DPoP-Nonce" in resp.headers

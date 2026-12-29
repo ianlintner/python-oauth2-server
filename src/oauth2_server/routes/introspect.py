@@ -179,9 +179,8 @@ async def introspect(request: Request) -> Response:
     # `_salvage_old_cnf` in routes/token.py); opaque access tokens — or any
     # token that isn't a JWT — simply decode to no claims, so `cnf` is never
     # found and this whole block is a no-op, leaving unbound tokens
-    # unaffected. `token_type` still reports the stored "Bearer" below even
-    # on a successful DPoP-bound introspection (documented Rust quirk, kept
-    # for parity) — only `cnf` is echoed back.
+    # unaffected. `token_type` reports "DPoP" when a DPoP thumbprint (`jkt`)
+    # is present (RFC 9449 §6.2), otherwise "Bearer".
     # Deliberately decodes the PRESENTED value (like the jti extraction
     # below), not row.access_token: a DPoP-bound token introspected via its
     # opaque refresh-token value skips the binding check. Accepted parity —
@@ -284,7 +283,7 @@ async def introspect(request: Request) -> Response:
         scope=row.scope,
         client_id=row.client_id,
         username=username,
-        token_type="Bearer",
+        token_type="DPoP" if jkt is not None else "Bearer",
         exp=int(deadline.timestamp()),
         iat=iat,
         nbf=iat,

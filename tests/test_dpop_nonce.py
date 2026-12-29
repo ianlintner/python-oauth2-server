@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from oauth2_server.services.dpop import DpopError, DpopValidated
+from oauth2_server.services.dpop import DpopValidated
 from oauth2_server.services.dpop_nonce import (
     DpopNonceError,
     DpopNonceIssuer,
@@ -64,7 +64,7 @@ def test_valid_nonce_accepted():
     issuer.verify(nonce)  # must not raise
 
 
-def test_forged_nonce_rejected_as_invalid_proof():
+def test_forged_nonce_gets_use_dpop_nonce_challenge():
     issuer = DpopNonceIssuer(SECRET_A, lifetime_secs=300)
     nonce = issuer.issue()
     # Byte 10 sits inside the 16-byte HMAC tag (bytes 8-23) — flipping it
@@ -76,9 +76,15 @@ def test_forged_nonce_rejected_as_invalid_proof():
     assert exc_info.value.kind == "invalid"
 
     validated = DpopValidated(jkt="jkt", nonce=forged)
-    with pytest.raises(DpopError) as dpop_exc_info:
-        enforce_dpop_nonce(validated, issuer)
-    assert dpop_exc_info.value.error == "invalid_dpop_proof"
+    response = enforce_dpop_nonce(validated, issuer)
+    # RFC 9449 §8: ANY nonce rejection (forged/malformed too) is answered
+    # with a fresh `use_dpop_nonce` challenge + `DPoP-Nonce` header.
+    assert response is not None
+    assert response.status_code == 400
+    import json
+
+    assert json.loads(response.body)["error"] == "use_dpop_nonce"
+    assert "DPoP-Nonce" in response.headers
 
 
 def test_stale_nonce_returns_use_dpop_nonce(monkeypatch):

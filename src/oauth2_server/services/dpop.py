@@ -25,12 +25,16 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import jwt
 from fastapi import Request
 from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from oauth2_server import clock
+
+if TYPE_CHECKING:
+    from oauth2_server.services.dpop_nonce import DpopNonceIssuer
 
 # +/-5 minutes acceptance window on the proof's `iat` claim (dpop.rs line 55).
 DPOP_IAT_SKEW_SECS = 300
@@ -186,6 +190,7 @@ def validate_dpop_proof(
     replay_store: DpopReplayStore,
     *,
     access_token: str | None = None,
+    nonce_issuer: DpopNonceIssuer | None = None,
 ) -> DpopValidated:
     """Validate a DPoP proof JWT per RFC 9449 §4.3.
 
@@ -209,6 +214,13 @@ def validate_dpop_proof(
     a proof to — `ath` is neither required nor checked, only carried
     through on `DpopValidated.ath`. The check sits before the replay-store
     insert so a rejected proof does not burn its `jti`.
+
+    `nonce_issuer` (RFC 9449 §8/§9 — D6, `stale-nonce`): when supplied, the
+    proof MUST carry a server-issued nonce that verifies against it. A
+    missing, stale, malformed or forged nonce raises `DpopError
+    ("use_dpop_nonce", ...)` **before** the `±300s` `iat` window and
+    **before** `replay_store.check_and_insert`; a proof whose nonce mode
+    is OFF (`nonce_issuer is None`) is still judged on `iat` alone.
     """
     try:
         header = jwt.get_unverified_header(proof)
@@ -277,6 +289,9 @@ def validate_dpop_proof(
                 "invalid_dpop_proof", "DPoP proof ath does not match the presented access token"
             )
 
+    # Type checks both happen before ANY nonce/iat enforcement: a numeric
+    # `iat` string or a non-str `nonce` stays `400 invalid_dpop_proof` even
+    # when nonce mode is on.
     iat_claim = claims["iat"]
     if not isinstance(iat_claim, (int, float)):
         # PyJWT decodes JSON numbers as int/float; a numeric *string* like
@@ -284,9 +299,6 @@ def validate_dpop_proof(
         # tightened to a strict type check so a malformed/hostile proof
         # can't smuggle a non-numeric-typed `iat` past this gate.
         raise DpopError("invalid_dpop_proof", "DPoP proof iat must be a number")
-    iat = float(iat_claim)
-    if not (-DPOP_IAT_SKEW_SECS <= (clock.time() - iat) <= DPOP_IAT_SKEW_SECS):
-        raise DpopError("invalid_dpop_proof", "DPoP proof iat is outside the acceptance window")
 
     # A validly-signed proof can carry any JSON type for the optional
     # `nonce` claim (e.g. `"nonce": 12345`). `DpopNonceIssuer.verify`
@@ -299,6 +311,32 @@ def validate_dpop_proof(
     nonce = claims.get("nonce")
     if nonce is not None and not isinstance(nonce, str):
         raise DpopError("invalid_dpop_proof", "DPoP proof nonce must be a string")
+
+    # RFC 9449 §8/§9 (D6): when nonce enforcement is active, a missing/stale
+    # nonce is answered with `use_dpop_nonce` BEFORE the iat window and
+    # BEFORE the replay-store insert — a backdated proof (`stale-nonce`,
+    # clock advanced by +3600s) still carries the pre-advance nonce, so the
+    # nonce (not the stale iat) must decide the error. When nonce mode is
+    # OFF (`nonce_issuer is None`) the iat window below still rejects it as
+    # `invalid_dpop_proof`.
+    if nonce_issuer is not None:
+        # Local import: dpop_nonce.py imports DpopError/DpopValidated from
+        # this module, so a top-level import here would be circular.
+        from oauth2_server.services.dpop_nonce import DpopNonceError
+
+        if nonce is None:
+            raise DpopError("use_dpop_nonce", "DPoP proof must include a server-issued nonce")
+        try:
+            nonce_issuer.verify(nonce)
+        except DpopNonceError as exc:
+            # Any verify rejection (missing, stale, malformed/wrong-length,
+            # HMAC mismatch) becomes a `use_dpop_nonce` challenge per RFC
+            # 9449 §8, never `invalid_dpop_proof`.
+            raise DpopError("use_dpop_nonce", exc.description) from exc
+
+    iat = float(iat_claim)
+    if not (-DPOP_IAT_SKEW_SECS <= (clock.time() - iat) <= DPOP_IAT_SKEW_SECS):
+        raise DpopError("invalid_dpop_proof", "DPoP proof iat is outside the acceptance window")
 
     replay_store.check_and_insert(str(claims["jti"]))
 

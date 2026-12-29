@@ -127,7 +127,7 @@ async def test_nonce_required_client_bootstrap(client_app):
     assert claims["cnf"]["jkt"] == jwk_thumbprint(pub_jwk)
 
 
-async def test_forged_nonce_gets_invalid_dpop_proof_no_fresh_nonce(client_app):
+async def test_forged_nonce_gets_use_dpop_nonce_with_fresh_nonce(client_app):
     await _seed_nonce_required_client(client_app)
     real_nonce = client_app.app.state.dpop_nonce_issuer.issue()
     forged_nonce = _flip_tag_bit(real_nonce)
@@ -140,10 +140,12 @@ async def test_forged_nonce_gets_invalid_dpop_proof_no_fresh_nonce(client_app):
         headers={"DPoP": proof},
     )
 
+    # RFC 9449 §8: a forged/malformed nonce is answered `use_dpop_nonce` +
+    # a fresh DPoP-Nonce header (same challenge as missing/stale), never
+    # `invalid_dpop_proof`.
     assert resp.status_code == 400
-    assert resp.json()["error"] == "invalid_dpop_proof"
-    # A tamperer must not be handed a fresh nonce to keep guessing against.
-    assert "dpop-nonce" not in {k.lower() for k in resp.headers}
+    assert resp.json()["error"] == "use_dpop_nonce"
+    assert "DPoP-Nonce" in resp.headers
 
 
 async def test_non_string_nonce_rejected_400_not_500(client_app):
@@ -419,7 +421,7 @@ async def test_introspect_with_matching_proof_active_true_and_cnf(client_app):
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["active"] is True
-    assert body["token_type"] == "Bearer"
+    assert body["token_type"] == "DPoP"
     assert body["cnf"]["jkt"] == jwk_thumbprint(pub_jwk)
 
 
