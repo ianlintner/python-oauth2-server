@@ -11,9 +11,11 @@ the narrow, deliberately non-widening semantics that Phase 4c added:
   satisfy OMITS the claim;
 * an unsatisfiable `essential` claim still returns a successful response
   (OIDC Core §5.5.1 makes `essential` a hint, not a hard requirement);
-* `acr` / `auth_time` stay absent at code redemption — the token endpoint has
-  no session to attest to them (the `userinfo` member is not honored at all,
-  and `claims_parameter_supported` stays unadvertised).
+* `acr` stays absent at code redemption — there is no session fact to attest
+  to it; `auth_time` is carried from the login session on the authorization
+  code and repeated on the redeemed ID token (D5, OIDC-3.1.2.1-auth-time-claim).
+  (The `userinfo` member is honored at `/oauth/userinfo`; `claims_parameter_supported`
+  is advertised.)
 """
 
 from __future__ import annotations
@@ -102,11 +104,11 @@ def test_select_records_value_constraints():
 # --- end-to-end --------------------------------------------------------------
 
 
-async def test_claims_request_acr_and_auth_time_omitted_without_session(client_app):
-    """`acr`/`auth_time` need a session fact the token endpoint does not have."""
+async def test_claims_request_acr_omitted_auth_time_from_session(client_app):
+    """`acr` has no session fact, so it stays absent; `auth_time` repeats the login session (D5)."""
     decoded = await _id_token_for(client_app, claims={"id_token": {"acr": None, "auth_time": None}})
     assert "acr" not in decoded
-    assert "auth_time" not in decoded
+    assert isinstance(decoded["auth_time"], int)
 
 
 async def test_claims_request_cannot_widen_scope(client_app):
