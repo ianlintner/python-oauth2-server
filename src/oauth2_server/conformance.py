@@ -682,9 +682,12 @@ def _validate_client(client: SeedClient) -> None:
     # lax `^https?://...$` shape regex: the server POSTs the RS256-signed
     # logout_token to `backchannel_logout_uri` itself, so it must be https
     # with a public host (SSRF-class guard), while the redirect-style URIs
-    # must be http(s) without a fragment.
+    # must be http(s) without a fragment. Conformance seed loading is the one
+    # place the loopback `http://` exception applies (D4) — the contract's
+    # logout receiver is `http://127.0.0.1:<port>/...` — and the outbound POST
+    # guard is relaxed for that same shape only while conformance mode is on.
     if client.backchannel_logout_uri and not is_valid_backchannel_logout_uri(
-        client.backchannel_logout_uri
+        client.backchannel_logout_uri, allow_insecure_loopback=True
     ):
         raise ConformanceError(
             f"client {cid!r}: invalid logout URI {client.backchannel_logout_uri!r}"

@@ -24,7 +24,7 @@ from oauth2_server.services.client_assertion import (
 from oauth2_server.services.credential_storage import verify_client_secret
 from oauth2_server.services.events_bus import EventBus, emit_event
 from oauth2_server.services.jwks_cache import JwksCache, resolve_client_jwks
-from oauth2_server.services.outbound import is_public_address
+from oauth2_server.services.outbound import is_loopback_http_uri, is_public_address
 from oauth2_server.storage.base import Storage
 
 logger = logging.getLogger(__name__)
@@ -271,18 +271,29 @@ BACKCHANNEL_LOGOUT_URI_ERROR = (
     "backchannel_logout_uri must be an absolute https URL with a public host"
 )
 
+# Conformance-only loopback exception (D4): the contract's logout receiver is
+# `http://127.0.0.1:<port>/...`. The one validation rule lives in
+# `services/outbound.py::is_loopback_http_uri` and is shared by seed intake
+# and the outbound dispatch: a plaintext loopback literal host, no embedded
+# userinfo and no fragment (a query is allowed — a registered frontchannel
+# URI may already carry one).
 
-def is_valid_backchannel_logout_uri(uri: str) -> bool:
+
+def is_valid_backchannel_logout_uri(uri: str, *, allow_insecure_loopback: bool = False) -> bool:
     """Whether `uri` is acceptable as a client `backchannel_logout_uri`.
 
-    The server POSTs to this URL itself, so it must be an `https` URL (a
-    relying party is a server; the RFC 8252 loopback exception does not
-    apply) whose host is not a loopback/link-local/unspecified name or
-    literal (see `is_valid_jwks_uri`) and not a private or otherwise
-    non-global IP literal in any spelling. Hostnames are additionally checked
-    against their resolved addresses at dispatch time
-    (`services/outbound.py`).
+    The server POSTs to this URL itself, so it must be an `https` URL (the RFC
+    8252 loopback exception does not apply) whose host is not a loopback or
+    link-local/unspecified name or literal (see `is_valid_jwks_uri`) and not a
+    private or non-global IP literal in any spelling; hostnames are checked
+    again against their resolved addresses at dispatch (`services/outbound.py`).
+
+    `allow_insecure_loopback` is passed **only** by conformance seed loading,
+    admitting `http://` on a literal loopback host (the contract's receiver);
+    every other caller keeps the strict https + public-host rule.
     """
+    if allow_insecure_loopback and is_loopback_http_uri(uri):
+        return True
     # Parse the authority strictly first: an unmatched IPv6 bracket makes
     # `urlparse` raise, and a non-numeric, out-of-range or empty port is only
     # noticed when `.port` is read. All of those are plain validation failures.

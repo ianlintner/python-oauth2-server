@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import secrets
 from typing import TYPE_CHECKING
 
 from starlette.requests import Request
@@ -12,6 +14,12 @@ from oauth2_server.services.users import load_active_user
 
 if TYPE_CHECKING:
     from oauth2_server.models import User
+
+# Bounded participating-RP tracking (D2.2): the session is a client-held
+# cookie (~4 KB), so the list is capped on count and serialized size, with
+# oldest entries evicted FIFO on overflow.
+MAX_SESSION_CLIENTS = 32
+MAX_SESSION_CLIENTS_BYTES = 1024
 
 
 def current_user_id(request: Request) -> str | None:
@@ -69,6 +77,11 @@ def set_login(
     request.session.clear()
     request.session["user_id"] = user.id
     request.session["auth_time"] = int(clock.time())
+    # OIDC Back-Channel Logout 1.0 §2.4 `sid`: one random id per login
+    # session, stamped on every ID token issued from it and on the logout
+    # token sent to back-channel-subscribed RPs. Fresh event: no RPs yet.
+    request.session["session_id"] = secrets.token_urlsafe(24)
+    request.session["session_clients"] = []
     # role/email/username feed the admin guard (routes/admin/guard.py) and
     # future admin-surface actor attribution — mirrors the Rust session,
     # which stores the same fields at login.
@@ -91,3 +104,51 @@ def set_login(
         request.session["acr"] = acr
     if amr is not None:
         request.session["amr"] = list(amr)
+
+
+def session_id(request: Request) -> str | None:
+    """The login session's `session_id` (`sid`), if it has one."""
+    value = request.session.get("session_id")
+    return value if isinstance(value, str) and value else None
+
+
+def ensure_session_id(request: Request) -> str:
+    """The session's `session_id`, minted on first use. A cookie issued
+    before `session_id` existed gets one the first time an app signs in."""
+    current = session_id(request)
+    if current is None:
+        current = secrets.token_urlsafe(24)
+        request.session["session_id"] = current
+    return current
+
+
+def session_client_ids(request: Request) -> list[str]:
+    """The client_ids that asked for an authorization code in this browser
+    session, oldest-first. A cookie that is not a list of strings reads as
+    no participants."""
+    stored = request.session.get("session_clients")
+    if not isinstance(stored, list):
+        return []
+    return [cid for cid in stored if isinstance(cid, str)]
+
+
+def _session_clients_json_bytes(clients: list[str]) -> int:
+    return len(json.dumps(clients).encode("utf-8"))
+
+
+def record_session_client(request: Request, client_id: str) -> None:
+    """Record `client_id` as a participant in this login session. Never fails
+    authorization: past the cookie budget the oldest entries are evicted from
+    the front, and a `client_id` that alone exceeds it is skipped."""
+    clients = session_client_ids(request)
+    if client_id in clients:
+        clients.remove(client_id)
+    clients.append(client_id)
+    if _session_clients_json_bytes([client_id]) > MAX_SESSION_CLIENTS_BYTES:
+        clients.remove(client_id)
+    while clients and (
+        len(clients) > MAX_SESSION_CLIENTS
+        or _session_clients_json_bytes(clients) > MAX_SESSION_CLIENTS_BYTES
+    ):
+        clients.pop(0)
+    request.session["session_clients"] = clients

@@ -20,7 +20,7 @@ from oauth2_server.storage import migrations as m
 def test_packaged_sql():
     assert storage.MIGRATIONS_DIR == Path(storage.__file__).resolve().parent / "sql_migrations"
     rows = storage.load_migration_files()
-    assert [v for v, _, _ in rows] == list(range(1, 29))
+    assert [v for v, _, _ in rows] == list(range(1, 30))
     assert rows == storage.load_migration_files(storage.MIGRATIONS_DIR)
 
 
@@ -60,7 +60,7 @@ async def ledger(engine):
 async def test_concurrent_start_and_upgrade(engine):
     await asyncio.gather(m.run_migrations(engine), m.run_migrations(engine))
     before = await ledger(engine)
-    assert len(before) == 28
+    assert len(before) == 29
     for row, (v, name, sql) in zip(before, storage.load_migration_files(), strict=True):
         assert (row.version, row.name) == (v, name)
         assert row.checksum == hashlib.sha256(sql.encode()).hexdigest()
@@ -71,7 +71,7 @@ async def test_concurrent_start_and_upgrade(engine):
         await conn.exec_driver_sql("DROP TABLE py_schema_version")
         await conn.exec_driver_sql("CREATE TABLE py_schema_version(version INTEGER PRIMARY KEY)")
         await conn.exec_driver_sql(
-            "INSERT INTO py_schema_version VALUES (?)", [(i,) for i in range(1, 29)]
+            "INSERT INTO py_schema_version VALUES (?)", [(i,) for i in range(1, 30)]
         )
     assert (await m.migration_status(engine))["checksum_backfill_needed"]
     assert len((await ledger(engine))[0]) == 1
@@ -85,7 +85,7 @@ async def test_concurrent_start_and_upgrade(engine):
     [
         ("DELETE FROM py_schema_version WHERE version=5", "MigrationGapError"),
         ("UPDATE py_schema_version SET checksum='' WHERE version=1", "MigrationChecksumError"),
-        ("INSERT INTO py_schema_version (version) VALUES (29)", "MigrationDowngradeError"),
+        ("INSERT INTO py_schema_version (version) VALUES (30)", "MigrationDowngradeError"),
     ],
 )
 async def test_refusal_is_atomic(engine, sql, error):
@@ -114,7 +114,7 @@ async def test_legacy_requires_explicit_validated_prefix(engine, tmp_path):
         await conn.exec_driver_sql("DELETE FROM py_schema_version")
     with pytest.raises(m.LegacySchemaAdoptionRequired):
         await m.run_migrations(engine)
-    for n in (0, 2, 29):
+    for n in (0, 2, 30):
         with pytest.raises(m.MigrationError):
             await m.adopt_legacy_schema(engine, through_version=n)
         assert not await ledger(engine)
@@ -123,7 +123,7 @@ async def test_legacy_requires_explicit_validated_prefix(engine, tmp_path):
     with pytest.raises(m.MigrationError):
         await m.adopt_legacy_schema(engine, through_version=1)
     await m.run_migrations(engine)
-    assert len(await ledger(engine)) == 28
+    assert len(await ledger(engine)) == 29
 
 
 async def test_rollback_failed_ddl(engine, tmp_path):
@@ -155,11 +155,11 @@ def test_cli_no_secret_read_only_status(tmp_path):
     url = f"sqlite+aiosqlite:///{path}"
     assert cli(url, "status")["current_version"] == 0
     assert not path.exists()
-    assert cli("invalid", "--database-url", url, "apply")["current_version"] == 28
+    assert cli("invalid", "--database-url", url, "apply")["current_version"] == 29
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE py_schema_version")
         db.execute("CREATE TABLE py_schema_version (version INTEGER PRIMARY KEY)")
-        db.executemany("INSERT INTO py_schema_version VALUES (?)", [(i,) for i in range(1, 29)])
+        db.executemany("INSERT INTO py_schema_version VALUES (?)", [(i,) for i in range(1, 30)])
     before = path.read_bytes()
     assert cli(url, "status")["checksum_backfill_needed"]
     assert path.read_bytes() == before
@@ -179,3 +179,22 @@ def test_cli_adoption_and_errors(tmp_path):
     cli(url, "adopt", "--through-version", "2", code=3)
     assert cli(url, "adopt", "--through-version", "1")["current_version"] == 1
     assert "password" not in cli("broken://user:password@host", "status", code=1)
+
+
+async def test_v29_adds_sid_to_codes_and_tokens(engine):
+    """V29 creates `authorization_codes.sid`/`auth_time` and `tokens.sid`
+    (refresh keeps the `sid`), all nullable on pre-existing rows."""
+    await m.run_migrations(engine)
+    async with engine.begin() as conn:
+        cols = {
+            row[1]: row
+            for row in (
+                await conn.exec_driver_sql("PRAGMA table_info(authorization_codes)")
+            ).fetchall()
+        }
+        assert "sid" in cols and cols["sid"][3] == 0
+        assert "auth_time" in cols and cols["auth_time"][3] == 0
+        token_cols = {
+            row[1] for row in (await conn.exec_driver_sql("PRAGMA table_info(tokens)")).fetchall()
+        }
+        assert "sid" in token_cols

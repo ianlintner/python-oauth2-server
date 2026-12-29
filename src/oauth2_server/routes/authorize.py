@@ -99,7 +99,13 @@ from oauth2_server.services.jar import process_jar
 from oauth2_server.services.limits import LimitError, check_json_param
 from oauth2_server.services.rar import RarError, validate_authorization_details
 from oauth2_server.services.resource import validate_resource_for_client
-from oauth2_server.sessions import current_acr, current_amr, load_session_user
+from oauth2_server.sessions import (
+    current_acr,
+    current_amr,
+    ensure_session_id,
+    load_session_user,
+    record_session_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -838,6 +844,13 @@ async def _issue_authorization_response(
     by `GET /authorize` and `POST /consent`)."""
     config = request.app.state.config
     storage = request.app.state.storage
+    # This client has now participated in the browser session (D2.2), so a
+    # later `/oauth/logout` can scope its back- and front-channel notifications
+    # to clients actually part of this session. `sid` is the login session's
+    # `session_id`, stamped on the code so the ID token minted at redemption
+    # (or in the hybrid response) carries it (BCL-2.2).
+    record_session_client(request, client.client_id)
+    sid = ensure_session_id(request)
     auth_code = await AuthorizeService(storage, config).issue_code(
         client,
         user_id,
@@ -850,6 +863,7 @@ async def _issue_authorization_response(
         resource=resource,
         claims_request=claims_request,
         dpop_jkt=dpop_jkt,
+        sid=sid,
     )
     request.app.state.metrics.oauth_authorization_codes_issued.inc()
     emit_event(
@@ -883,6 +897,7 @@ async def _issue_authorization_response(
                 acr=current_acr(request),
                 amr=current_amr(request),
                 auth_time=request.session.get("auth_time"),
+                sid=sid,
             )
         except ValueError as exc:
             # RS256 configured with no usable signing key — a server-side

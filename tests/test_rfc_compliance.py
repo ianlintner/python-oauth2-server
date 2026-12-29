@@ -51,6 +51,7 @@ from tests.helpers import (
     seed_user,
     trust_client,
 )
+from tests.test_logout import _sid_cookie
 from tests.test_metrics import _metric_value
 from tests.test_social_login import _mock_transport, _state_from_location
 from tests.test_token_endpoint import run_code_flow
@@ -840,7 +841,8 @@ async def test_backchannel_logout_token_shape():
         await login_session(client_app)
 
         id_token_hint = jwt.encode(
-            {"iss": ISSUER, "sub": "u1", "aud": "client1", "exp": 9999999999, "iat": 0},
+            {"iss": ISSUER, "sub": "u1", "aud": "client1", "exp": 9999999999, "iat": 0}
+            | {"sid": _sid_cookie(client_app)},
             JWT_SECRET,
             algorithm="HS256",
         )

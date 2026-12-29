@@ -48,6 +48,7 @@ def mint_id_token(
     acr: str | None = None,
     amr: list[str] | None = None,
     auth_time: int | None = None,
+    sid: str | None = None,
     claims_selection: ClaimsSelection | None = None,
 ) -> str:
     """Build and encode an id_token for `user_id` as `sub`.
@@ -85,6 +86,7 @@ def mint_id_token(
         acr=acr,
         amr=amr,
         auth_time=auth_time,
+        sid=sid,
     )
     if access_token is not None:
         claims.at_hash = half_hash(access_token)

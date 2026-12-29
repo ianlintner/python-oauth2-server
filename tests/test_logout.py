@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import json
+from types import SimpleNamespace
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -28,9 +31,65 @@ ISSUER = "https://auth.example.com"
 JWT_SECRET = "unit-test-secret-not-for-production-0123456789abcdef"
 
 
-def _id_token_hint(*, sub: str, aud: str, exp: int = 9999999999) -> str:
+def _session_cookie(client):
+    """(signer, session-data dict) for the browser session cookie.
+
+    `/oauth/authorize` re-sets the session cookie under a second path, so the
+    jar can hold two copies; the newest (longest) one is the live value.
+    """
+    import base64
+
+    from itsdangerous import TimestampSigner
+
+    from oauth2_server.security import derive_session_key
+
+    values = [c.value for c in client.cookies.jar if c.name == "oauth2_session"]
+    assert values, "login session cookie missing"
+    signer = TimestampSigner(derive_session_key(JWT_SECRET))
+    # The live cookie is the one with the most keys, i.e. the most recent
+    # write (the login one carries acr/amr/session_id already).
+    decoded = [json.loads(base64.b64decode(signer.unsign(v))) for v in values]
+    return signer, max(decoded, key=lambda d: len(d))
+
+
+def _sid_cookie(client) -> str:
+    """The `session_id` the login session cookie carries (BCL-2.2 `sid`)."""
+    return _session_cookie(client)[1]["session_id"]
+
+
+def _record_participant(client, client_id: str = "client1") -> None:
+    """Add `client_id` to the session's participating-RP list.
+
+    `/oauth/authorize` does this for every real authorization; these logout
+    tests drive `/oauth/logout` directly, so they set it the same way.
+    """
+    signer, data = _session_cookie(client)
+    ids = list(data.get("session_clients") or [])
+    if client_id in ids:
+        ids.remove(client_id)
+    ids.append(client_id)
+    data["session_clients"] = ids
+    _write_session_cookie(client, signer, data)
+
+
+def _write_session_cookie(client, signer, data: dict) -> None:
+    """Make `data` the one session cookie the client carries."""
+    import base64
+
+    encoded = base64.b64encode(json.dumps(data).encode())
+    cookie = signer.sign(encoded).decode()
+    # Replace every stored copy — the authorize response re-sets the cookie
+    # under a second path, so a plain jar lookup would be ambiguous.
+    for stored in list(client.cookies.jar):
+        if stored.name == "oauth2_session":
+            client.cookies.jar.clear(stored.domain, stored.path, stored.name)
+    client.cookies.set("oauth2_session", cookie)
+
+
+def _id_token_hint(*, sub: str, aud: str, exp: int = 9999999999, sid: str | None = None) -> str:
+    claims = {"iss": ISSUER, "sub": sub, "aud": aud, "exp": exp, "iat": 0}
     return jwt.encode(
-        {"iss": ISSUER, "sub": sub, "aud": aud, "exp": exp, "iat": 0},
+        claims | ({"sid": sid} if sid else {}),
         JWT_SECRET,
         algorithm="HS256",
     )
@@ -153,6 +212,7 @@ async def test_logout_renders_frontchannel_iframes(client_app):
         frontchannel_logout_session_required=True,
     )
     await login_session(client_app)
+    _record_participant(client_app)
 
     resp = await client_app.get("/oauth/logout")
     assert resp.status_code == 200, resp.text
@@ -210,7 +270,7 @@ async def test_backchannel_logout_posts_valid_token(rsa_pem):
         )
         await login_session(client_app)
 
-        id_token_hint = _id_token_hint(sub="u1", aud="client1")
+        id_token_hint = _id_token_hint(sub="u1", aud="client1", sid=_sid_cookie(client_app))
         resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
         assert resp.status_code == 200, resp.text
 
@@ -250,6 +310,7 @@ async def test_backchannel_logout_token_signed_with_published_key(rsa_pem):
         captured = _capture_http(client_app.app)
         await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await client_app.get("/oauth/logout")
         assert resp.status_code == 200, resp.text
 
@@ -263,14 +324,16 @@ async def test_backchannel_logout_token_signed_with_published_key(rsa_pem):
             jwt.decode(token, JWT_SECRET, algorithms=["HS256"], options={"verify_aud": False})
 
 
-async def test_backchannel_logout_skipped_without_rs256_key(client_app):
+async def test_backchannel_logout_skipped_without_rs256_key(client_app, caplog):
     """No RS256 key: nothing verifiable can be sent, and `jwt_secret` is never used."""
     captured = _capture_http(client_app.app)
     await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
     await login_session(client_app)
+    _record_participant(client_app)
     resp = await client_app.get("/oauth/logout")
     assert resp.status_code == 200, resp.text
     assert captured == []
+    assert "no RS256 signing key" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -278,7 +341,7 @@ async def test_backchannel_logout_skipped_without_rs256_key(client_app):
     [["127.0.0.1"], ["10.0.0.5"], ["169.254.169.254"], ["::1"], ["93.184.216.34", "192.168.1.9"]],
 )
 async def test_backchannel_logout_skips_targets_resolving_to_non_public_addresses(
-    rsa_pem, monkeypatch, answers
+    rsa_pem, monkeypatch, caplog, answers
 ):
     async def resolve(host: str, port: int) -> list[str]:
         return answers
@@ -288,26 +351,30 @@ async def test_backchannel_logout_skips_targets_resolving_to_non_public_addresse
         captured = _capture_http(client_app.app)
         await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await client_app.get("/oauth/logout")
         assert resp.status_code == 200, resp.text
         assert captured == []
+        assert "unacceptable target" in caplog.text
 
 
 @pytest.mark.parametrize(
     "uri", ["http://rp.example/bc", "https://127.0.0.1/bc", "https://10.0.0.5/bc"]
 )
-async def test_backchannel_logout_skips_stored_rows_with_unacceptable_uris(rsa_pem, uri):
+async def test_backchannel_logout_skips_stored_rows_with_unacceptable_uris(rsa_pem, caplog, uri):
     async with _rs256_app(rsa_pem) as client_app:
         captured = _capture_http(client_app.app)
         await reseed_client(client_app, backchannel_logout_uri=uri)
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await client_app.get("/oauth/logout")
         assert resp.status_code == 200, resp.text
         assert captured == []
+        assert "unacceptable target" in caplog.text
 
 
 async def test_backchannel_logout_stalled_dns_lookup_releases_slot_without_sending(
-    rsa_pem, monkeypatch
+    rsa_pem, monkeypatch, caplog
 ):
     async def stalled(host: str, port: int) -> list[str]:
         await asyncio.sleep(3600)
@@ -323,9 +390,11 @@ async def test_backchannel_logout_stalled_dns_lookup_releases_slot_without_sendi
         )
         await reseed_client(client_app, backchannel_logout_uri="https://rp.example/bc")
         await login_session(client_app)
+        _record_participant(client_app)
         resp = await asyncio.wait_for(client_app.get("/oauth/logout"), timeout=5)
         assert resp.status_code == 200, resp.text
         assert captured == []
+        assert "unacceptable target" in caplog.text
 
 
 async def test_backchannel_logout_requests_do_not_share_connections_across_hostnames(rsa_pem):
@@ -361,12 +430,24 @@ async def test_backchannel_logout_uri_rejects_private_targets():
 
 
 async def test_backchannel_logout_delivers_to_multiple_clients_concurrently(rsa_pem):
+    """The receivers answer only once both requests are in."""
     async with _rs256_app(rsa_pem) as client_app:
         await _deliver_to_multiple_clients(client_app)
 
 
 async def _deliver_to_multiple_clients(client_app):
-    captured = _capture_http(client_app.app)
+    captured: list[httpx.Request] = []
+    both_arrived = asyncio.Barrier(2)
+
+    async def receive(request: httpx.Request) -> httpx.Response:
+        async with asyncio.timeout(2):
+            await both_arrived.wait()
+        captured.append(request)
+        return httpx.Response(200)
+
+    client_app.app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(receive), timeout=10
+    )
 
     await reseed_client(
         client_app,
@@ -381,6 +462,8 @@ async def _deliver_to_multiple_clients(client_app):
         backchannel_logout_session_required=False,
     )
     await login_session(client_app)
+    _record_participant(client_app, "client1")
+    _record_participant(client_app, "client2")
 
     id_token_hint = _id_token_hint(sub="u1", aud="client1")
     resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
@@ -396,48 +479,32 @@ async def _deliver_to_multiple_clients(client_app):
     return captured
 
 
-async def test_anon_sid_does_not_dispatch_backchannel(client_app):
-    captured: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200)
-
-    client_app.app.state.http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=10
-    )
-    await reseed_client(
-        client_app,
-        backchannel_logout_uri="https://rp.example/bc",
-        backchannel_logout_session_required=True,
-    )
-
-    resp = await client_app.get("/oauth/logout", params={"sid": "anything"})
-    assert resp.status_code == 200, resp.text
-    assert captured == []
+async def test_anon_sid_does_not_dispatch_backchannel(rsa_pem):
+    async with _rs256_app(rsa_pem) as client_app:
+        captured = _capture_http(client_app.app)
+        await reseed_client(
+            client_app,
+            backchannel_logout_uri="https://rp.example/bc",
+            backchannel_logout_session_required=True,
+        )
+        resp = await client_app.get("/oauth/logout", params={"sid": "anything"})
+        assert resp.status_code == 200, resp.text
+        assert captured == []
 
 
-async def test_hint_without_session_does_not_dispatch_backchannel(client_app):
-    captured: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(200)
-
-    client_app.app.state.http_client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=10
-    )
-    await reseed_client(
-        client_app,
-        backchannel_logout_uri="https://rp.example/bc",
-        backchannel_logout_session_required=False,
-    )
-
-    resp = await client_app.get(
-        "/oauth/logout", params={"id_token_hint": _id_token_hint(sub="u1", aud="client1")}
-    )
-    assert resp.status_code == 200, resp.text
-    assert captured == []
+async def test_hint_without_session_does_not_dispatch_backchannel(rsa_pem):
+    async with _rs256_app(rsa_pem) as client_app:
+        captured = _capture_http(client_app.app)
+        await reseed_client(
+            client_app,
+            backchannel_logout_uri="https://rp.example/bc",
+            backchannel_logout_session_required=False,
+        )
+        resp = await client_app.get(
+            "/oauth/logout", params={"id_token_hint": _id_token_hint(sub="u1", aud="client1")}
+        )
+        assert resp.status_code == 200, resp.text
+        assert captured == []
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +517,7 @@ async def test_valid_hint_revokes_users_tokens(client_app):
     assert resp.status_code == 200, resp.text
     access_token = resp.json()["access_token"]
 
-    id_token_hint = _id_token_hint(sub="u1", aud="client1")
+    id_token_hint = _id_token_hint(sub="u1", aud="client1", sid=_sid_cookie(client_app))
     logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
     assert logout_resp.status_code == 200, logout_resp.text
 
@@ -464,9 +531,10 @@ async def test_logout_hint_without_matching_session_does_not_revoke(client_app):
     assert resp.status_code == 200, resp.text
     access_token = resp.json()["access_token"]
 
+    sid = _sid_cookie(client_app)
     # A different browser: no login session.
     client_app.cookies.clear()
-    id_token_hint = _id_token_hint(sub="u1", aud="client1")
+    id_token_hint = _id_token_hint(sub="u1", aud="client1", sid=sid)
     logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
     assert logout_resp.status_code == 200, logout_resp.text
 
@@ -481,12 +549,61 @@ async def test_logout_hint_for_other_user_does_not_revoke(client_app):
     access_token = resp.json()["access_token"]
 
     # Session belongs to u1; the hint names someone else.
-    id_token_hint = _id_token_hint(sub="someone-else", aud="client1")
+    id_token_hint = _id_token_hint(sub="someone-else", aud="client1", sid=_sid_cookie(client_app))
     logout_resp = await client_app.get("/oauth/logout", params={"id_token_hint": id_token_hint})
     assert logout_resp.status_code == 200, logout_resp.text
 
     introspect_resp = await post_introspect(client_app, access_token)
     assert introspect_resp.json()["active"] is True
+
+
+async def test_logout_hint_must_be_an_id_token(client_app):
+    """An access, introspection or logout token signed with the same key is
+    not an ID token; rejecting it keeps a hint from proving a session."""
+    await login_session(client_app)
+    tokens = {
+        "at+jwt": jwt.encode(
+            {"iss": ISSUER, "sub": "u1", "aud": "client1", "exp": 9999999999, "iat": 0},
+            JWT_SECRET,
+            algorithm="HS256",
+            headers={"typ": "at+jwt"},
+        ),
+        "logout+jwt": jwt.encode(
+            {
+                "iss": ISSUER,
+                "sub": "u1",
+                "aud": "client1",
+                "exp": 9999999999,
+                "iat": 0,
+                "jti": "j1",
+                "sid": "s1",
+                "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+            },
+            JWT_SECRET,
+            algorithm="HS256",
+            headers={"typ": "logout+jwt"},
+        ),
+        "events-without-typ": jwt.encode(
+            {
+                "iss": ISSUER,
+                "sub": "u1",
+                "aud": "client1",
+                "exp": 9999999999,
+                "iat": 0,
+                "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+            },
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "no-audience": jwt.encode(
+            {"iss": ISSUER, "sub": "u1", "exp": 9999999999, "iat": 0},
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+    }
+    for name, token in tokens.items():
+        resp = await client_app.get("/oauth/logout", params={"id_token_hint": token})
+        assert resp.status_code == 400, f"{name}: {resp.text}"
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +624,28 @@ async def test_check_session_iframe_returns_html(client_app):
 # `mod tests`: redirect_url_is_json_encoded_not_raw /
 # redirect_url_does_not_allow_script_breakout / no_redirect_script_when_absent)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("uri", "sid", "src"),
+    [
+        (
+            "https://rp.example/fc",
+            "s1",
+            f"https://rp.example/fc?iss={quote(ISSUER, safe='')}&sid=s1",
+        ),
+        (
+            "https://rp.example/fc?app=1",
+            "s1",
+            f"https://rp.example/fc?app=1&iss={quote(ISSUER, safe='')}&sid=s1",
+        ),
+        ("https://rp.example/fc?app=1", None, "https://rp.example/fc?app=1"),
+    ],
+)
+def test_frontchannel_iframe_keeps_the_query_and_sends_iss_and_sid_together(uri, sid, src):
+    client = SimpleNamespace(frontchannel_logout_uri=uri)
+    page = logout._render_frontchannel_page([client], ISSUER, sid, None)
+    assert f'<iframe src="{html.escape(src, quote=True)}"' in page
 
 
 def test_frontchannel_redirect_url_is_json_encoded():
@@ -552,6 +691,7 @@ async def test_frontchannel_logout_allows_inline_script_and_rp_iframes(client_ap
         frontchannel_logout_session_required=True,
     )
     await login_session(client_app)
+    _record_participant(client_app)
     resp = await client_app.get("/oauth/logout")
     assert resp.status_code == 200, resp.text
     assert "<iframe" in resp.text

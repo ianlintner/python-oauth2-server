@@ -30,7 +30,7 @@ from oauth2_server.keys import KeySet, rsa_public_key
 from oauth2_server.models import Client
 from oauth2_server import clock
 from oauth2_server.services.outbound import OutboundTargetError, post_to_public_https_target
-from oauth2_server.sessions import current_user_id
+from oauth2_server.sessions import current_user_id, session_client_ids
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -46,7 +46,14 @@ _BACKCHANNEL_CONCURRENCY = 5
 
 
 class _InvalidHint(Exception):
-    """Raised internally when `id_token_hint` fails to decode/verify."""
+    """Raised internally when `id_token_hint` fails to decode/verify or is
+    not an ID token (an access, refresh or logout token signed with the same
+    key is not a hint)."""
+
+
+# JOSE `typ` headers this server sets on non-ID-token JWTs it signs with the
+# same keys; a hint carrying one of these is never an ID token.
+_NON_ID_TOKEN_TYPES = frozenset({"at+jwt", "logout+jwt", "token-introspection+jwt", "dpop+jwt"})
 
 
 def _error(description: str, status: int = 400) -> JSONResponse:
@@ -102,10 +109,17 @@ def _decode_hint(id_token_hint: str, config, keyset: KeySet | None) -> dict:
     except jwt.PyJWTError as exc:
         raise _InvalidHint from exc
 
+    # An `id_token_hint` MUST be an ID token (RP-Initiated Logout §2): an
+    # access, introspection or logout token signed with the same key (the
+    # server stamps a distinct `typ` on each) is rejected before verification.
+    token_typ = header.get("typ")
+    if isinstance(token_typ, str) and token_typ.lower() in _NON_ID_TOKEN_TYPES:
+        raise _InvalidHint
+
     alg = header.get("alg")
     if alg == "HS256":
         try:
-            return jwt.decode(
+            claims = jwt.decode(
                 id_token_hint,
                 config.jwt_secret,
                 algorithms=["HS256"],
@@ -114,6 +128,7 @@ def _decode_hint(id_token_hint: str, config, keyset: KeySet | None) -> dict:
             )
         except jwt.PyJWTError as exc:
             raise _InvalidHint from exc
+        return _require_id_token_claims(claims)
 
     if alg != "RS256":
         raise _InvalidHint
@@ -129,17 +144,37 @@ def _decode_hint(id_token_hint: str, config, keyset: KeySet | None) -> dict:
             last_error = exc
             continue
         try:
-            return jwt.decode(
+            claims = jwt.decode(
                 id_token_hint,
                 public_key,
                 algorithms=["RS256"],
                 issuer=config.issuer,
                 options={"verify_aud": False},
             )
+            return _require_id_token_claims(claims)
         except jwt.PyJWTError as exc:
             last_error = exc
 
     raise _InvalidHint from last_error
+
+
+def _require_id_token_claims(claims: dict) -> dict:
+    """Reject a verified JWT that is not an ID token. A back-channel logout
+    token carries the `events` claim (and no `sub` when only `sid` is sent);
+    an ID token has a string `sub` and an `aud` (string/list) and no events."""
+    events = claims.get("events")
+    if isinstance(events, dict) and _BACKCHANNEL_EVENT in events:
+        raise _InvalidHint
+    sub = claims.get("sub")
+    aud = claims.get("aud")
+    aud_ok = (
+        isinstance(aud, str)
+        and bool(aud)
+        or (isinstance(aud, list) and any(isinstance(a, str) for a in aud))
+    )
+    if not (isinstance(sub, str) and sub) or not aud_ok:
+        raise _InvalidHint
+    return claims
 
 
 def _extract_audiences(claims: dict) -> list[str]:
@@ -189,6 +224,7 @@ async def _dispatch_backchannel_logout(
     keyset: KeySet | None,
     sub: str | None,
     sid: str | None,
+    allow_insecure_loopback: bool = False,
 ) -> None:
     now = int(clock.time())
     claims: dict = {
@@ -228,6 +264,7 @@ async def _dispatch_backchannel_logout(
             client.backchannel_logout_uri,
             content=f"logout_token={logout_token}",
             headers={"Content-Type": "application/x-www-form-urlencoded"},
+            allow_insecure_loopback=allow_insecure_loopback,
         )
     except OutboundTargetError:
         logger.warning(
@@ -240,17 +277,28 @@ async def _dispatch_backchannel_logout(
         pass
 
 
-async def _dispatch_backchannel_logout_bounded(
-    semaphore: asyncio.Semaphore,
+async def _notify_clients(
+    clients: list[Client],
     http_client: httpx.AsyncClient,
-    client: Client,
     config,
     keyset: KeySet | None,
-    sub: str | None,
+    sub: str,
     sid: str | None,
+    allow_insecure_loopback: bool,
 ) -> None:
-    async with semaphore:
-        await _dispatch_backchannel_logout(http_client, client, config, keyset, sub, sid)
+    """Send every logout token, `_BACKCHANNEL_CONCURRENCY` at a time. This is
+    one background task, because several of them run one after another and a
+    slow RP would then hold up the next."""
+    semaphore = asyncio.Semaphore(_BACKCHANNEL_CONCURRENCY)
+
+    async def send(client: Client) -> None:
+        token_sid = sid if client.backchannel_logout_session_required and sid else None
+        async with semaphore:
+            await _dispatch_backchannel_logout(
+                http_client, client, config, keyset, sub, token_sid, allow_insecure_loopback
+            )
+
+    await asyncio.gather(*(send(c) for c in clients if c.backchannel_logout_uri))
 
 
 def _redirect_script(url: str) -> str:
@@ -273,9 +321,13 @@ def _render_frontchannel_page(
 ) -> str:
     iframes = []
     for client in clients:
-        src = f"{client.frontchannel_logout_uri}?iss={quote(issuer, safe='')}"
-        if client.frontchannel_logout_session_required and sid:
-            src += f"&sid={quote(sid, safe='')}"
+        # Front-Channel Logout §2: `iss` and `sid` are sent together or not
+        # at all (no `iss` alone), and any query string already registered
+        # on `frontchannel_logout_uri` is preserved.
+        src = client.frontchannel_logout_uri
+        if sid:
+            sep = "&" if "?" in src else "?"
+            src += f"{sep}iss={quote(issuer, safe='')}&sid={quote(sid, safe='')}"
         iframes.append(
             f'<iframe src="{html.escape(src, quote=True)}" style="display:none" '
             'sandbox="allow-scripts allow-same-origin"></iframe>'
@@ -304,13 +356,19 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
     # The user bound to this browser's login session (None without one).
     # Only this session-derived identity is used to address back-channel
     # logout, and a hint only triggers revocation when it names this same
-    # user; query parameters are never trusted for either. No `sid` is
-    # issued yet, so a session id exists only if a session stored one.
+    # user; query parameters are never trusted for either. `sid` is the
+    # login session's random session_id, stamped on every ID token issued
+    # from this session and on the logout token of a session-required client.
+    # Read all three BEFORE the session is purged below.
     session_user = current_user_id(request)
     sid = request.session.get("session_id")
+    participating_ids: set[str] = set(session_client_ids(request))
 
     hint_sub: str | None = None
+    hint_sid: str | None = None
     hint_clients: list[Client] = []
+    hint_present = bool(id_token_hint)
+    hint_matches_session = False
 
     # --- 1. id_token_hint: decode, aud check, identify the requesting client ---
     if id_token_hint:
@@ -331,48 +389,96 @@ async def logout(request: Request, background_tasks: BackgroundTasks):
         claim_sub = claims.get("sub")
         if isinstance(claim_sub, str) and claim_sub:
             hint_sub = claim_sub
+        claim_sid = claims.get("sid")
+        if isinstance(claim_sid, str) and claim_sid:
+            hint_sid = claim_sid
 
-    # --- post_logout_redirect_uri: must be a post-logout URI of the client
-    # identified by the hint (no hint -> nothing to match against) ---
+    # A hint that carries the `sid` of this session is proof that its client
+    # takes part, even when the cookie does not list it: the conformance runner
+    # replays the cookie from before `/oauth/authorize`. Any other hint, from an
+    # older login or without a `sid` (the device grant has no browser session),
+    # may still name the redirect below, but it adds no RP and revokes nothing.
+    hint_matches_session = (
+        session_user is not None
+        and hint_sub == session_user
+        and hint_sid is not None
+        and hint_sid == sid
+    )
+    if hint_matches_session:
+        participating_ids |= {c.client_id for c in hint_clients}
+
+    # --- participating RPs (D2.5): clients that asked for a code in this
+    # browser session, resolved to registered Client rows for no-hint
+    # post_logout_redirect_uri matching below. ---
+    all_clients: list[Client] | None = None
+
+    async def _all_clients() -> list[Client]:
+        nonlocal all_clients
+        if all_clients is None:
+            all_clients = await storage.list_all_clients()
+        return all_clients
+
+    # --- post_logout_redirect_uri: must be registered on the client(s) the
+    # hint identifies, or — when no hint was supplied — on one of the
+    # participating session clients (D3.1). Validated BEFORE any revocation,
+    # session clear or notification. ---
     redirect_url: str | None = None
+    initiating_client_ids: set[str] = set()
     if post_logout_redirect_uri:
-        error = _validate_post_logout_redirect_uri(post_logout_redirect_uri, hint_clients)
+        if hint_present:
+            candidates = hint_clients
+        else:
+            candidate_ids = participating_ids
+            candidates = [c for c in await _all_clients() if c.client_id in candidate_ids]
+        error = _validate_post_logout_redirect_uri(post_logout_redirect_uri, candidates)
         if error:
             return _error(error)
+        if hint_present:
+            initiating_client_ids = {c.client_id for c in candidates}
+        else:
+            initiating_client_ids = {
+                c.client_id
+                for c in candidates
+                if post_logout_redirect_uri in c.get_post_logout_redirect_uris()
+            }
         redirect_url = _append_state(post_logout_redirect_uri, state)
 
     # --- 2. Revoke only for a hint that matches the caller's own session ---
-    if session_user is not None and hint_sub == session_user:
+    if hint_matches_session:
         await storage.revoke_tokens_by_user_id(session_user)
 
     # --- 3. Always purge the browser session, hint or not ---
     request.session.clear()
 
-    clients = await storage.list_all_clients()
+    clients = [c for c in await _all_clients() if c.client_id in participating_ids]
 
-    # --- 4. Back-channel logout: only for a session that really existed.
-    # Dispatch runs after the response is sent (bounded concurrency), so
-    # slow RPs never hold up the caller. ---
+    # --- 4. Back-channel logout: only for a session that really existed, and
+    # only to the clients that participated in it. Dispatch runs after the
+    # response is sent (bounded concurrency), so slow RPs never hold up the
+    # caller. The loopback `http://` exception is conformance-mode only. ---
     if session_user is not None:
-        http_client = request.app.state.http_client
-        semaphore = asyncio.Semaphore(_BACKCHANNEL_CONCURRENCY)
-        for client in clients:
-            if not client.backchannel_logout_uri:
-                continue
-            token_sid = sid if client.backchannel_logout_session_required and sid else None
-            background_tasks.add_task(
-                _dispatch_backchannel_logout_bounded,
-                semaphore,
-                http_client,
-                client,
-                config,
-                keyset,
-                session_user,
-                token_sid,
-            )
+        background_tasks.add_task(
+            _notify_clients,
+            clients,
+            request.app.state.http_client,
+            config,
+            keyset,
+            session_user,
+            sid,
+            getattr(request.app.state, "conformance", None) is not None,
+        )
 
-    # --- 5. Front-channel logout: triggers whenever ANY client subscribes ---
-    frontchannel_clients = [c for c in clients if c.frontchannel_logout_uri]
+    # --- 5. Front-channel logout: participating clients that subscribe. When
+    # a post_logout_redirect_uri is present the initiating RP is driving the
+    # navigation itself and awaits the 302 — it gets no iframe. Without one,
+    # every participating front-channel RP gets an iframe (including the
+    # initiating RP). ---
+    frontchannel_clients = [
+        c
+        for c in clients
+        if c.frontchannel_logout_uri
+        and not (redirect_url is not None and c.client_id in initiating_client_ids)
+    ]
     if frontchannel_clients:
         page = _render_frontchannel_page(frontchannel_clients, config.issuer, sid, redirect_url)
         return HTMLResponse(page)

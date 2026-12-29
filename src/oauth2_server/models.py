@@ -215,6 +215,9 @@ class Token(BaseModel):
     # token they used to be salvaged from is no longer stored.
     cnf: str = ""
     audience: str = ""
+    # The browser login session's `sid` (OIDC Back-Channel Logout 1.0 §2.4),
+    # carried forward so an ID token minted on refresh keeps the same `sid`.
+    sid: str | None = None
 
     def access_token_digest(self) -> str:
         """The stored access-token digest (never the token itself)."""
@@ -254,6 +257,10 @@ class AuthorizationCode(BaseModel):
     claims_request: str | None = None
     token_family: str | None = None
     dpop_jkt: str | None = None
+    # The browser login session this code was issued for (BCL-2.2): the
+    # `/oauth/token` ID token repeats it as `sid` so an RP can match the
+    # back-channel logout token's `sid` against the one it received.
+    sid: str | None = None
 
 
 class DeviceAuthorization(BaseModel):
@@ -388,6 +395,9 @@ class IdTokenClaims(BaseModel):
     acr: str | None = None
     amr: list[str] | None = None
     auth_time: int | None = None
+    # OIDC Back-Channel Logout 1.0 §2.4 `sid`: the session id, when the
+    # authorization carried one. Omitted from the JWT when absent.
+    sid: str | None = None
 
 
 class TokenResponse(BaseModel):
