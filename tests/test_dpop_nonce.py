@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from oauth2_server.services.dpop import DpopError, DpopValidated
+from oauth2_server.services.dpop import DpopValidated
 from oauth2_server.services.dpop_nonce import (
     DpopNonceError,
     DpopNonceIssuer,
@@ -64,7 +64,26 @@ def test_valid_nonce_accepted():
     issuer.verify(nonce)  # must not raise
 
 
-def test_forged_nonce_rejected_as_invalid_proof():
+@pytest.mark.parametrize("suffix", ["=", "\n", "!", " "])
+def test_nonce_must_match_canonical_encoding(suffix):
+    issuer = DpopNonceIssuer(SECRET_A, lifetime_secs=300)
+    with pytest.raises(DpopNonceError) as exc_info:
+        issuer.verify(issuer.issue() + suffix)
+    assert exc_info.value.kind == "invalid"
+
+
+def test_nonce_rejects_standard_base64_alphabet(monkeypatch):
+    # The bucket bytes end in 0xffff, so the encoding always contains `_`.
+    monkeypatch.setattr("oauth2_server.clock.time", lambda: 0xFFFF)
+    issuer = DpopNonceIssuer(SECRET_A, lifetime_secs=1)
+    nonce = issuer.issue()
+    standard = nonce.replace("-", "+").replace("_", "/")
+    assert "_" in nonce
+    with pytest.raises(DpopNonceError):
+        issuer.verify(standard)
+
+
+def test_forged_nonce_gets_use_dpop_nonce_challenge():
     issuer = DpopNonceIssuer(SECRET_A, lifetime_secs=300)
     nonce = issuer.issue()
     # Byte 10 sits inside the 16-byte HMAC tag (bytes 8-23) — flipping it
@@ -76,9 +95,14 @@ def test_forged_nonce_rejected_as_invalid_proof():
     assert exc_info.value.kind == "invalid"
 
     validated = DpopValidated(jkt="jkt", nonce=forged)
-    with pytest.raises(DpopError) as dpop_exc_info:
-        enforce_dpop_nonce(validated, issuer)
-    assert dpop_exc_info.value.error == "invalid_dpop_proof"
+    response = enforce_dpop_nonce(validated, issuer)
+    # This server chooses to issue a replacement even for a forged nonce.
+    assert response is not None
+    assert response.status_code == 400
+    import json
+
+    assert json.loads(response.body)["error"] == "use_dpop_nonce"
+    assert "DPoP-Nonce" in response.headers
 
 
 def test_stale_nonce_returns_use_dpop_nonce(monkeypatch):
@@ -453,10 +477,7 @@ def _query_param(location: str, name: str) -> str:
     return parse_qs(urlsplit(location).query)[name][0]
 
 
-async def test_userinfo_requires_nonce_for_nonce_client(client_app):
-    """Divergence 62 (RFC 9449 §9): a nonce-requiring client's DPoP-bound token
-    is refused at userinfo without a nonce — 401 `use_dpop_nonce` carrying a
-    fresh `DPoP-Nonce` — and accepted once the client retries with it."""
+async def _nonce_bound_user_token(client_app):
     await _seed_nonce_client(client_app)
     key = generate_dpop_key()
     nonce = await _bootstrap_nonce(client_app, key)
@@ -488,14 +509,42 @@ async def test_userinfo_requires_nonce_for_nonce_client(client_app):
         basic_auth=NONCE_CLIENT,
         headers={"DPoP": proof},
     )
-    access_token = token_resp.json()["access_token"]
+    assert token_resp.status_code == 200
+    return token_resp.json()["access_token"], key, token_resp.headers["dpop-nonce"]
 
-    no_nonce, _ = make_dpop_proof(
-        USERINFO_URL, "GET", key, extra_claims={"ath": ath_for(access_token)}
+
+@pytest.mark.parametrize("has_nonce", [False, True])
+async def test_userinfo_checks_key_before_nonce_challenge_or_replay(client_app, has_nonce):
+    token, key, nonce = await _nonce_bound_user_token(client_app)
+    claims = {"ath": ath_for(token)}
+    headers = {"Authorization": f"DPoP {token}"}
+    wrong, _ = make_dpop_proof(
+        USERINFO_URL, "GET", nonce=nonce if has_nonce else None, jti="binding", extra_claims=claims
+    )
+    rejected = await client_app.get("/oauth/userinfo", headers={**headers, "DPoP": wrong})
+    assert rejected.status_code == 401
+    assert rejected.json()["error"] == "invalid_token"
+    assert "dpop-nonce" not in rejected.headers
+
+    # Only a validated proof consumes the identifier.
+    valid, _ = make_dpop_proof(USERINFO_URL, "GET", key, nonce, jti="binding", extra_claims=claims)
+    accepted = await client_app.get("/oauth/userinfo", headers={**headers, "DPoP": valid})
+    assert accepted.status_code == 200
+    replay = await client_app.get("/oauth/userinfo", headers={**headers, "DPoP": valid})
+    assert replay.status_code == 401
+    assert replay.json()["error"] == "invalid_token"
+
+
+@pytest.mark.parametrize("kind", ["missing", "noncanonical", "forged"])
+async def test_userinfo_requires_nonce_for_nonce_client(client_app, kind):
+    access_token, key, nonce = await _nonce_bound_user_token(client_app)
+    invalid = {"missing": None, "noncanonical": nonce + "=", "forged": _flip_bit(nonce, 10)}
+    proof, _ = make_dpop_proof(
+        USERINFO_URL, "GET", key, nonce=invalid[kind], extra_claims={"ath": ath_for(access_token)}
     )
     refused = await client_app.get(
         "/oauth/userinfo",
-        headers={"Authorization": f"DPoP {access_token}", "DPoP": no_nonce},
+        headers={"Authorization": f"DPoP {access_token}", "DPoP": proof},
     )
     assert refused.status_code == 401
     assert refused.json()["error"] == "use_dpop_nonce"

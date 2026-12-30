@@ -12,12 +12,12 @@ attacker-reachable on every authorization request:
   GRANTED scope already permits it (`email` needs the `email` scope,
   `preferred_username` needs `profile`), so a `claims` document asking for
   `email` on an `openid`-only grant leaves the id_token exactly as it would
-  have been. `acr`/`auth_time` need no scope, but they need a session fact
-  the token endpoint does not have — the minter simply has nothing to put
-  there at redemption.
+  have been. `acr`/`auth_time` need no scope; `auth_time` repeats the login
+  session carried on the authorization code (D5), while `acr` has no session
+  fact to attest to it.
 * **The only observable effect is omission.** A `value` / `values` constraint
-  the real claim value does not satisfy drops the claim from the id_token;
-  everything else is a no-op over the existing scope-gated behavior.
+  can drop an optional claim, but not the session `auth_time` required by
+  `max_age` (OIDC Core §3.1.2.1).
 * **`essential` is a hint, not a requirement** (OIDC Core §5.5.1): an
   unsatisfiable essential claim is logged at DEBUG and the response still
   succeeds. Failing the whole flow would let any client turn a claim this
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 # The id_token claims this server can answer a `claims` request for, mapped to
 # the scope that must ALREADY have been granted for them to appear at all.
-# `None` = no scope gate (but still no value to report at the token endpoint).
+# `None` = no scope gate; `auth_time` comes from the login session on the code (D5).
 _SUPPORTED: dict[str, str | None] = {
     "acr": None,
     "auth_time": None,

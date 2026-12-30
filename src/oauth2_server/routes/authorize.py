@@ -864,6 +864,7 @@ async def _issue_authorization_response(
         claims_request=claims_request,
         dpop_jkt=dpop_jkt,
         sid=sid,
+        auth_time=request.session.get("auth_time"),
     )
     request.app.state.metrics.oauth_authorization_codes_issued.inc()
     emit_event(

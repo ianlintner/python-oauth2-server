@@ -25,8 +25,9 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from oauth2_server.services.dpop import jwk_thumbprint
 from tests.conftest import build_client_app
-from tests.helpers import post_token, reseed_client
+from tests.helpers import generate_dpop_key, make_dpop_proof, post_token, reseed_client
 
 JWT_MEDIA_TYPE = "application/token-introspection+jwt"
 ISSUER = "https://auth.example.com"
@@ -74,6 +75,36 @@ async def _introspect(client_app, token: str, accept: str | None = None, **auth)
     if accept is not None:
         headers["Accept"] = accept
     return await client_app.post("/oauth/introspect", data={"token": token}, headers=headers)
+
+
+@pytest.mark.parametrize("signer", [None, "holder", "resource_server"])
+async def test_signed_introspection_reports_dpop_binding(jwt_client_app, signer):
+    key = generate_dpop_key()
+    proof, jwk = make_dpop_proof(f"{ISSUER}/oauth/token", "POST", key)
+    issued = await post_token(
+        jwt_client_app,
+        {"grant_type": "client_credentials"},
+        basic_auth=("client1", CLIENT_SECRET),
+        headers={"DPoP": proof},
+    )
+    assert issued.status_code == 200
+    headers = {**_basic_auth(), "Accept": JWT_MEDIA_TYPE}
+    if signer:
+        proof_key = key if signer == "holder" else generate_dpop_key()
+        headers["DPoP"], _ = make_dpop_proof(f"{ISSUER}/oauth/introspect", "POST", proof_key)
+    resp = await jwt_client_app.post(
+        "/oauth/introspect", data={"token": issued.json()["access_token"]}, headers=headers
+    )
+    assert resp.status_code == 200
+    assert JWT_MEDIA_TYPE in resp.headers["content-type"]
+    payload = jwt.decode(
+        resp.text, CLIENT_SECRET, algorithms=["HS256"], issuer=ISSUER, audience="client1"
+    )
+    body = payload["token_introspection"]
+    assert body["active"] is True
+    assert body["token_type"] == "DPoP"
+    assert body["cnf"] == {"jkt": jwk_thumbprint(jwk)}
+    assert body["aud"] == "client1"
 
 
 async def test_rfc9701_jwt_accept_header_returns_jwt_introspection_response(jwt_client_app):

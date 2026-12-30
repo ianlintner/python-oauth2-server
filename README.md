@@ -162,13 +162,13 @@ Phase 3b (see `docs/plans/2026-07-20-python-oauth2-port-phase-3b.md` and `docs/P
 "Accepted divergences" 14–19) ports the three protocol extensions from the Rust server, fixing
 several documented Rust spec violations along the way:
 
-- **DPoP (RFC 9449)** — `POST /oauth/token` and `POST /oauth/introspect` accept an optional
-  `DPoP` proof header. A valid ES256/RS256/PS256-family proof binds the issued access token to
-  the caller's key (`cnf.jkt` claim, `token_type: "DPoP"` in the response); clients flagged
-  `dpop_nonce_required` must first complete a `use_dpop_nonce` challenge/response round trip
-  (`DPoP-Nonce` response header) before a proof is accepted. Introspection of a `cnf`-bound token
-  requires a matching proof or returns `{"active": false}` — never an error, so cross-endpoint or
-  wrong-key proofs can't be used to probe token state.
+- **DPoP (RFC 9449)** — a valid `DPoP` proof at `POST /oauth/token` binds the issued
+  access token to the caller's key (`cnf.jkt`, `token_type: "DPoP"`). For clients flagged
+  `dpop_nonce_required`, a missing or invalid nonce triggers a `use_dpop_nonce` challenge.
+  Configured CORS exposes `DPoP-Nonce` on challenges and successful responses. Authenticated,
+  authorized `POST /oauth/introspect` returns `token_type: "DPoP"` and `cnf.jkt` for an active
+  DPoP-bound access token in JSON or signed responses, without requiring the holder's proof
+  (§6.2). The resource server, including UserInfo, checks the proof against that binding.
 - **Rich Authorization Requests — RAR (RFC 9396)** — `authorization_details` is accepted at
   `GET /oauth/authorize` (and via PAR), `POST /oauth/token`, and validated against a configured
   type allowlist (`rar_types_supported`, default `["openid"]`); violations are rejected before a
@@ -614,8 +614,8 @@ out:
   authorize endpoint via a minter shared with the token endpoint (`services/id_token.py::
   mint_id_token`), so the hybrid and token-endpoint id_tokens share the same claim construction
   and TTL (`config.access_token_ttl_secs`) instead of Rust's hardcoded one-hour expiry (divergence
-  40); the hybrid id_token additionally carries `acr`, `amr`, and `auth_time` from the session,
-  which the token endpoint omits since it has no session to draw from. The id_token's `c_hash` is
+  40). Both carry the original session `auth_time` via the login and authorization code;
+  only the front-channel token also carries `acr` and `amr`. The id_token's `c_hash` is
   `base64url(SHA-256(code)[:16])` with no padding;
   `at_hash` is omitted (no access token is issued on this path). `nonce` is REQUIRED for the
   hybrid response type per OIDC Core §3.3.2.11 — a missing `nonce` is a redirect error
@@ -729,11 +729,11 @@ input-validation gaps the Phase 3b/4a/4b backlogs recorded:
 - **`claims` honored in the id_token** — the `claims` request stored on the authorization code is
   read back when the id_token is minted (`services/claims_request.py`, divergence 59). The
   semantics are deliberately narrow: a requested claim is delivered only when the granted SCOPE
-  already permits it (`claims` can never widen a grant), a `value`/`values` constraint the actual
-  value does not satisfy omits the claim, and an unsatisfiable `essential` claim is a DEBUG log,
-  not an error. `acr`/`auth_time` stay absent at code redemption (the token endpoint has no
-  session to attest to them). The `userinfo` member is still not honored, so
-  `claims_parameter_supported` remains unadvertised.
+  already permits it (`claims` can never widen a grant). An incompatible `value`/`values`
+  constraint omits an optional claim; an unmet `essential` hint is not an error. At code
+  redemption `acr` stays absent, but a stored login `auth_time` is preserved even if a filter
+  disagrees: it is mandatory with `max_age` (OIDC Core §3.1.2.1). The `userinfo` member is
+  honored at UserInfo and `claims_parameter_supported` is advertised.
 - **RFC 8707 refresh audience subset** — refreshing with a `resource` that is not among the
   audiences the grant was originally issued for is now `invalid_target`, rejected before any
   revocation; refreshing with NO `resource` carries the old `aud` forward instead of widening it

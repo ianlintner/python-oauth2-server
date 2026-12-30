@@ -29,7 +29,7 @@ from oauth2_server.services.dpop import (
     read_dpop_header,
     validate_dpop_proof,
 )
-from oauth2_server.services.dpop_nonce import enforce_dpop_nonce
+from oauth2_server.services.dpop_nonce import DpopNonceIssuer, use_dpop_nonce_response
 from oauth2_server.services.mtls import mtls_headers
 from oauth2_server import clock
 
@@ -346,7 +346,11 @@ _USERINFO_AUTH_SCHEMES = frozenset({"bearer", "dpop"})
 
 
 def _enforce_token_binding(
-    request: Request, config, token_str: str
+    request: Request,
+    config,
+    token_str: str,
+    *,
+    nonce_issuer: DpopNonceIssuer | None = None,
 ) -> tuple[JSONResponse | None, DpopValidated | None]:
     """Divergences 49/51: enforce an access token's `cnf` confirmation at the
     resource endpoint. Returns `(failure, dpop_validated)` — a 401 response on
@@ -355,18 +359,20 @@ def _enforce_token_binding(
     before phase 4b/4c and every token issued without a proof or a client
     certificate).
 
-    `cnf` is read with `decode_unverified_claims` — the storage row, not the
+    ``cnf`` is read with `decode_unverified_claims` — the storage row, not the
     signature, is userinfo's authority for whether a token is valid at all
     (see `userinfo` below), and this only reads a binding back out of a token
     that already passed that gate. Opaque tokens decode to no claims and so
     carry no binding, exactly as at introspection.
 
-    Each failure carries a DISTINCT `error_description`. That is deliberate
-    and safe here: unlike introspection (an unauthenticated-ish oracle that
-    collapses everything to `{"active": false}`), reaching this code already
-    required presenting a live access token, so the caller learns nothing
-    about a token they do not already hold. The descriptions never echo the
-    expected `jkt`/thumbprint.
+    ``nonce_issuer`` (RFC 9449 §9 — D6): when supplied, the proof's nonce is
+    verified after key binding in `validate_dpop_proof`, before the ``iat`` window
+    and before the replay-store insert — so a missing/stale/forged nonce
+    yields a 401 ``use_dpop_nonce`` + fresh ``DPoP-Nonce`` (the resource-server
+    shape), not ``invalid_token``. ``None`` preserves the nonce-OFF path.
+
+    Reaching this code requires a live access token. Error descriptions
+    distinguish binding failures but never echo the expected thumbprint.
     """
     cnf = decode_unverified_claims(token_str).get("cnf")
     if not isinstance(cnf, dict):
@@ -407,26 +413,25 @@ def _enforce_token_binding(
                 request.method,
                 config.issuer.rstrip("/") + "/oauth/userinfo",
                 # The SHARED per-app replay store (`app.state.dpop_replay`),
-                # the same one the token and introspection endpoints use, so
-                # a proof is single-use across every endpoint.
+                # also used by the token endpoint.
                 request.app.state.dpop_replay,
                 # Divergence 50: `ath` is required here, bound to the token
                 # exactly AS PRESENTED in the Authorization header.
                 access_token=token_str,
+                expected_jkt=jkt,
+                nonce_issuer=nonce_issuer,
             )
-        except DpopError:
+        except DpopError as exc:
+            if exc.error == "use_dpop_nonce" and nonce_issuer is not None:
+                return (
+                    _resource_nonce_challenge(
+                        use_dpop_nonce_response(nonce_issuer, exc.description)
+                    ),
+                    None,
+                )
+            if exc.error == "invalid_token":
+                return _dpop_invalid_token_response(exc.description), None
             return _dpop_invalid_token_response("DPoP proof validation failed"), None
-
-        # Compare UTF-8 bytes: `jkt` came off an unverified decode and may be
-        # non-ASCII, which makes `hmac.compare_digest` raise TypeError on
-        # `str` — same hazard/fix as `routes/introspect.py` (Task 3).
-        if not hmac.compare_digest(validated.jkt.encode("utf-8"), jkt.encode("utf-8")):
-            return (
-                _dpop_invalid_token_response(
-                    "DPoP proof key does not match the access token binding"
-                ),
-                None,
-            )
 
     thumb = cnf.get("x5t#S256")
     if isinstance(thumb, str) and thumb:
@@ -481,7 +486,14 @@ async def userinfo(request: Request) -> JSONResponse:
     if row is None or row.revoked or row.expires_at <= clock.now():
         return _invalid_token_response("Invalid or expired access token", config.issuer)
 
-    binding_failure, dpop_validated = _enforce_token_binding(request, config, token_str)
+    token_client = await storage.get_client(row.client_id)
+    dpop_nonce_issuer = request.app.state.dpop_nonce_issuer
+    active_nonce_issuer = (
+        dpop_nonce_issuer if dpop_nonce_issuer.required_for(token_client) else None
+    )
+    binding_failure, dpop_validated = _enforce_token_binding(
+        request, config, token_str, nonce_issuer=active_nonce_issuer
+    )
     if binding_failure is not None:
         return binding_failure
 
@@ -493,23 +505,6 @@ async def userinfo(request: Request) -> JSONResponse:
 
     scopes = set(row.scope.split())
     response: dict[str, str] = {"sub": subject, "iss": config.issuer, "aud": row.client_id}
-
-    token_client = None
-    if dpop_validated is not None:
-        # Divergences 53/62: userinfo has no client row of its own — look one
-        # up only on the proof path (at most once per request). A deleted
-        # client simply yields no nonce handling.
-        token_client = await storage.get_client(row.client_id)
-        if request.app.state.dpop_nonce_issuer.required_for(token_client):
-            # RFC 9449 §9: a resource server that requires nonces answers a
-            # missing/stale one with 401 `use_dpop_nonce` + a fresh
-            # `DPoP-Nonce` (the token endpoint's 400 is the AS-side shape).
-            try:
-                challenge = enforce_dpop_nonce(dpop_validated, request.app.state.dpop_nonce_issuer)
-            except DpopError:
-                return _dpop_invalid_token_response("DPoP proof validation failed")
-            if challenge is not None:
-                return _resource_nonce_challenge(challenge)
 
     # Divergence 63: the `userinfo` member of the `claims` request stored on
     # the authorization code this token descends from. Only ever subtracts.
@@ -527,6 +522,10 @@ async def userinfo(request: Request) -> JSONResponse:
             response["preferred_username"] = user.username
 
     result = JSONResponse(response)
-    if token_client is not None and request.app.state.dpop_nonce_issuer.required_for(token_client):
+    if (
+        dpop_validated is not None
+        and token_client is not None
+        and request.app.state.dpop_nonce_issuer.required_for(token_client)
+    ):
         result.headers["DPoP-Nonce"] = request.app.state.dpop_nonce_issuer.issue()
     return result

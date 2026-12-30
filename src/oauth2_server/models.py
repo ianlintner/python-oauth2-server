@@ -257,6 +257,10 @@ class AuthorizationCode(BaseModel):
     claims_request: str | None = None
     token_family: str | None = None
     dpop_jkt: str | None = None
+    # The browser login session's `auth_time` (OIDC Core §2 / 3.1.2.1)
+    # carried through code redemption so the ID token minted at `/oauth/token`
+    # repeats the session's authentication time (`auth_time` claim).
+    auth_time: int | None = None
     # The browser login session this code was issued for (BCL-2.2): the
     # `/oauth/token` ID token repeats it as `sid` so an RP can match the
     # back-channel logout token's `sid` against the one it received.

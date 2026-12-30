@@ -8,23 +8,28 @@ the narrow, deliberately non-widening semantics that Phase 4c added:
 * a requested claim is only ever delivered when the GRANTED SCOPE already
   permits it — `claims` can never widen a grant;
 * a `value` / `values` constraint that the actual claim value does not
-  satisfy OMITS the claim;
+  satisfy OMITS an optional claim, never the original login time;
 * an unsatisfiable `essential` claim still returns a successful response
   (OIDC Core §5.5.1 makes `essential` a hint, not a hard requirement);
-* `acr` / `auth_time` stay absent at code redemption — the token endpoint has
-  no session to attest to them (the `userinfo` member is not honored at all,
-  and `claims_parameter_supported` stays unadvertised).
+* `acr` stays absent at code redemption — there is no session fact to attest
+  to it; `auth_time` is carried from the login session on the authorization
+  code and repeated on the redeemed ID token (D5, OIDC-3.1.2.1-auth-time-claim).
+  (The `userinfo` member is honored at `/oauth/userinfo`; `claims_parameter_supported`
+  is advertised.)
 """
 
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 import jwt
+import pytest
 
+from oauth2_server import clock
 from oauth2_server.services.claims_request import select_id_token_claims
-from tests.helpers import login_session, post_token
+from tests.helpers import approve_consent, login_session, post_token
 from tests.test_token_endpoint import _pkce_pair
 
 REDIRECT_URI = "https://a.example/cb"
@@ -102,11 +107,70 @@ def test_select_records_value_constraints():
 # --- end-to-end --------------------------------------------------------------
 
 
-async def test_claims_request_acr_and_auth_time_omitted_without_session(client_app):
-    """`acr`/`auth_time` need a session fact the token endpoint does not have."""
-    decoded = await _id_token_for(client_app, claims={"id_token": {"acr": None, "auth_time": None}})
+@pytest.mark.parametrize(
+    ("constraint", "hybrid", "consent"),
+    [
+        (None, False, False),
+        ({"value": 1}, False, False),
+        ({"values": [1, 2]}, False, True),
+        ({"value": 1}, True, True),
+        ({"values": [1, 2]}, True, False),
+    ],
+)
+async def test_max_age_preserves_login_time(client_app, monkeypatch, constraint, hybrid, consent):
+    config = client_app.app.state.config
+    if consent:
+        config.consent_trusted_client_ids = []
+    now = clock.now() - timedelta(seconds=120)
+    monkeypatch.setattr(clock, "time", lambda: now.timestamp())
+    monkeypatch.setattr(clock, "now", lambda: now)
+    login_time = int(clock.time())
+    await login_session(client_app)
+    now += timedelta(seconds=30)
+    verifier, challenge = _pkce_pair()
+    params = {
+        "response_type": "code id_token" if hybrid else "code",
+        "client_id": BASIC[0],
+        "redirect_uri": REDIRECT_URI,
+        "scope": "openid",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "nonce": "login-time",
+        "max_age": 300,
+        "claims": json.dumps({"id_token": {"acr": None, "auth_time": constraint}}),
+    }
+    authz = await client_app.get("/oauth/authorize", params=params)
+    if consent:
+        assert authz.status_code == 200
+        authz = await approve_consent(client_app, authz)
+    assert authz.status_code == 302
+    location = urlparse(authz.headers["location"])
+    result = parse_qs(location.fragment if hybrid else location.query)
+
+    def decode(token):
+        return jwt.decode(
+            token, config.jwt_secret, algorithms=["HS256"], audience=BASIC[0], issuer=config.issuer
+        )
+
+    if hybrid:
+        assert decode(result["id_token"][0])["auth_time"] == login_time
+    now += timedelta(seconds=90)
+    resp = await post_token(
+        client_app,
+        {
+            "grant_type": "authorization_code",
+            "code": result["code"][0],
+            "redirect_uri": REDIRECT_URI,
+            "code_verifier": verifier,
+        },
+        basic_auth=BASIC,
+    )
+    assert resp.status_code == 200
+    decoded = decode(resp.json()["id_token"])
     assert "acr" not in decoded
-    assert "auth_time" not in decoded
+    assert decoded["iat"] == login_time + 120
+    assert isinstance(decoded["auth_time"], int)
+    assert decoded["auth_time"] == login_time
 
 
 async def test_claims_request_cannot_widen_scope(client_app):
