@@ -22,6 +22,7 @@ from oauth2_server.services.client_assertion import (
     JWT_BEARER_ASSERTION_TYPE,
     JtiGuardFull,
     JtiReplayGuard,
+    rsa_key_from_jwks,
     validate_client_assertion,
     verification_key_from_jwks,
 )
@@ -49,9 +50,16 @@ CLIENT_SECRET_JWT_SECRET = "client1-secret-jwt-key-0123456789abcdef"
 WRONG_CLIENT_SECRET = "wrong-secret-0123456789abcdefghijklmnop"
 
 
+def _pem(key) -> bytes:
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
 async def reseed_secret_jwt_client(client_app, **overrides):
-    """Reseed `client1` as a `client_secret_jwt` client whose secret is long
-    enough for HS256 (see `CLIENT_SECRET_JWT_SECRET`)."""
+    """Reseed client1 as client_secret_jwt with the long HS256 secret."""
     return await reseed_client(
         client_app,
         token_endpoint_auth_method="client_secret_jwt",
@@ -69,11 +77,7 @@ def generate_private_rsa_jwks(kid: str = "client-key-1") -> tuple[bytes, dict]:
     rather than crashing the token endpoint.
     """
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
+    pem = _pem(private_key)
     private_jwk = jwt.algorithms.RSAAlgorithm.to_jwk(private_key, as_dict=True)
     private_jwk["kid"] = kid
     return pem, {"keys": [private_jwk]}
@@ -274,8 +278,7 @@ async def test_assertion_expired_rejected(client_app):
 
 
 async def test_vector_l_client_assertion_jti_replay(client_app):
-    """RFC 7523 §3 / RFC 9700 §2.5: the same `(client_id, jti)` presented
-    twice must be rejected the second time."""
+    """RFC 7523 §3 / RFC 9700 §2.5: same `(client_id, jti)` presented twice is rejected."""
     await reseed_secret_jwt_client(client_app)
     assertion = make_client_assertion("client1", CLIENT_SECRET_JWT_SECRET, "HS256")
 
@@ -413,8 +416,7 @@ async def test_private_key_jwt_long_lived_assertion_rejected(client_app):
 
 
 async def test_assertion_without_form_client_id_resolves_from_sub(client_app):
-    """Divergence 36: a form carrying only `client_assertion` (no
-    `client_id`) resolves the client from the assertion's unverified `sub`."""
+    """Divergence 36: only `client_assertion` in the form; client from `sub`."""
     await reseed_secret_jwt_client(client_app)
     assertion = make_client_assertion("client1", CLIENT_SECRET_JWT_SECRET, "HS256")
     resp = await post_token(client_app, assertion_form(assertion, client_id=None))
@@ -680,8 +682,7 @@ def test_jti_guard_reclaims_expired_entries_at_capacity(monkeypatch):
 
 
 async def test_introspection_accepts_client_secret_jwt(client_app):
-    """Rust parity: every endpoint expects `aud` = the TOKEN endpoint URL,
-    including /oauth/introspect."""
+    """Rust parity: every endpoint expects `aud` == TOKEN endpoint URL."""
     await reseed_secret_jwt_client(client_app)
 
     token_resp = await post_token(
@@ -956,11 +957,7 @@ def _generate_ec_keypair(kid="ec-key-1"):
     from cryptography.hazmat.primitives.asymmetric import ec
 
     key = ec.generate_private_key(ec.SECP256R1())
-    pem = key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
+    pem = _pem(key)
     jwk = jwt.algorithms.ECAlgorithm.to_jwk(key.public_key(), as_dict=True)
     jwk["kid"] = kid
     return pem, {"keys": [jwk]}
@@ -1032,9 +1029,7 @@ async def test_private_key_jwt_key_policy_rejects_ineligible_rsa(client_app):
     assert resp.status_code == 401, resp.text
     assert resp.json()["error_description"] == "Client JWKS key is not suitable for PS256"
     key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
-    pem = key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-    )
+    pem = _pem(key)
     jwk = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
     jwk["kid"] = "small-key-1"
     await _reseed_pk(client_app, json.dumps({"keys": [jwk]}))
@@ -1059,9 +1054,7 @@ async def test_private_key_jwt_private_ec_jwk_rejected(client_app):
     from cryptography.hazmat.primitives.asymmetric import ec
 
     key = ec.generate_private_key(ec.SECP256R1())
-    pem = key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-    )
+    pem = _pem(key)
     jwk = jwt.algorithms.ECAlgorithm.to_jwk(key, as_dict=True)
     jwk["kid"] = "ec-key-1"
     await _reseed_pk(client_app, json.dumps({"keys": [jwk]}))
@@ -1069,3 +1062,19 @@ async def test_private_key_jwt_private_ec_jwk_rejected(client_app):
     resp = await post_token(client_app, assertion_form(assertion))
     assert resp.status_code == 401, resp.text
     assert resp.json()["error"] == "invalid_client"
+
+
+def test_shared_selector_key_policy_and_no_kid_ps256():
+    _, rs = generate_rsa_keypair()
+    _, ps = generate_rsa_keypair("ps")
+    ps["keys"][0].pop("alg", None)
+    key = verification_key_from_jwks({"keys": rs["keys"] + ps["keys"]}, None, "PS256")
+    exp = jwt.algorithms.RSAAlgorithm.from_jwk(ps["keys"][0]).public_numbers()
+    assert key.public_numbers() == exp
+    for meta in ({"use": "enc"}, {"key_ops": ["encrypt"]}):
+        bad = {"keys": [{**rs["keys"][0], **meta}]}
+        with pytest.raises(OAuthError) as exc:
+            verification_key_from_jwks(bad, "client-key-1", "RS256")
+        assert exc.value.description == "Client JWKS key is not suitable for RS256"
+        with pytest.raises(OAuthError):
+            rsa_key_from_jwks(bad, "client-key-1")

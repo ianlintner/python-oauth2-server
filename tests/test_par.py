@@ -208,11 +208,7 @@ async def test_par_request_uri_is_single_use(client_app):
 
 
 async def test_par_request_uri_duplicate_query_param_does_not_consume_entry(client_app):
-    """Task 6 review carry-over: the duplicate-query-param check (step 0 in
-    `authorize()`) runs before PAR resolution (step 1), so a malformed
-    request repeating `request_uri` must 400 without taking the entry out of
-    the store — a well-formed follow-up request with the same (single-use)
-    `request_uri` still succeeds."""
+    """Duplicate query param 400s without consuming the PAR request_uri entry."""
     request_uri = await _push_client1_par(client_app)
 
     await login_session(client_app)
@@ -368,5 +364,12 @@ async def test_par_body_media_type_and_encoding(client_app):
     bad = {"Content-Type": "application/x-www-form-urlencoded"}
     resp = await client_app.post(
         "/oauth/par", content="client_id=client1&response_type=code&client_id=%ff", headers=bad
+    )
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text
+
+
+async def test_par_multipart_file_part_rejected(client_app):
+    resp = await client_app.post(
+        "/oauth/par", files={"client_id": ("x.txt", b"client1"), "response_type": (None, "code")}
     )
     assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text

@@ -6,11 +6,9 @@ parsing) so duplicate parameters can be rejected per RFC 6749 §3.1, mirroring
 the Rust handler's use of `form_urlencoded::parse` over the raw body instead
 of serde.
 
-Validation order (all before client lookup/auth): non-UTF-8 body -> 400;
-duplicate parameter -> 400; missing client_id -> 400; missing response_type
--> 400. Client authentication then reuses `ClientService.authenticate` — the
-same RFC 6749 §2.3 logic as the token endpoint (Basic auth wins over body
-credentials; public clients pass with a bare client_id).
+Validation order (all before client auth): invalid encoding, duplicate
+parameter, missing client_id or response_type -> 400. Client authentication
+reuses `ClientService.authenticate` (RFC 6749 §2.3, as at the token endpoint).
 """
 
 from __future__ import annotations
@@ -46,7 +44,10 @@ async def form_request_pairs(request: Request, encoding_message: str):
     """Read a form body as ordered pairs; reject non-form media types and bad UTF-8."""
     media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media == "multipart/form-data":
-        return list((await request.form()).multi_items()), None
+        pairs = list((await request.form()).multi_items())
+        if any(not isinstance(value, str) for _, value in pairs):
+            return None, encoding_message
+        return pairs, None
     if media not in ("", "application/x-www-form-urlencoded"):
         if await request.body():
             return None, "Unsupported content type for request body"
