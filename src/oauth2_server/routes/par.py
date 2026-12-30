@@ -58,6 +58,11 @@ async def par(request: Request) -> JSONResponse:
         seen.add(key)
         params[key] = value
 
+    if "request_uri" in params:
+        return _par_error(
+            400, "invalid_request", "request_uri parameter is not allowed at the PAR endpoint"
+        )
+
     client_id = params.get("client_id")
     if not client_id:
         return _par_error(400, "invalid_request", "Missing client_id in PAR request")
@@ -71,6 +76,7 @@ async def par(request: Request) -> JSONResponse:
             params,
             request.headers.get("authorization"),
             mtls=mtls_headers(request, request.app.state.config),
+            extra_audiences=(f"{request.app.state.config.issuer.rstrip('/')}/oauth/par",),
         )
     except OAuthError as exc:
         return client_auth_failure_response(request, params, exc)

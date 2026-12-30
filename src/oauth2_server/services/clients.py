@@ -8,6 +8,7 @@ import ipaddress
 import logging
 import secrets
 import socket
+from collections.abc import Sequence
 from urllib.parse import unquote_plus, urlparse
 
 import anyio.to_thread
@@ -408,6 +409,7 @@ class ClientService:
         authorization_header: str | None,
         *,
         mtls: tuple[str | None, str | None] | None = None,
+        extra_audiences: Sequence[str] = (),
     ) -> Client:
         """Authenticate the client behind a request.
 
@@ -488,7 +490,7 @@ class ClientService:
             return client
 
         if client.token_endpoint_auth_method in _JWT_AUTH_METHODS:
-            await self._authenticate_jwt(client, request_form)
+            await self._authenticate_jwt(client, request_form, extra_audiences=extra_audiences)
             return client
 
         # RFC 8705 §2: certificate-bound methods. Reached before the secret
@@ -520,7 +522,9 @@ class ClientService:
         self._emit_client_validated(client.client_id, success=True)
         return client
 
-    async def _authenticate_jwt(self, client: Client, request_form: dict) -> None:
+    async def _authenticate_jwt(
+        self, client: Client, request_form: dict, *, extra_audiences: Sequence[str] = ()
+    ) -> None:
         """RFC 7523 §3 client authentication for a client registered with
         `client_secret_jwt` or `private_key_jwt`.
 
@@ -553,6 +557,8 @@ class ClientService:
             self._issuer.rstrip("/") + "/oauth/token",
             jwks=jwks,
             guard=self._jti_guard,
+            issuer=self._issuer.rstrip("/"),
+            extra_audiences=extra_audiences,
         )
 
     async def _authenticate_self_signed_tls(self, client: Client, thumbprint: str | None) -> None:

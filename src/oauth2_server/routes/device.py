@@ -17,7 +17,7 @@ import html
 import secrets
 import uuid
 from datetime import timedelta
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -57,7 +57,19 @@ def _normalize_user_code(raw: str) -> str:
 
 @router.post("/device_authorization")
 async def device_authorization(request: Request) -> JSONResponse:
-    form = dict(await request.form())
+    try:
+        body_str = (await request.body()).decode("utf-8")
+    except UnicodeDecodeError:
+        return oauth_error("invalid_request", "Invalid device authorization request body encoding")
+    form: dict[str, str] = {}
+    seen: set[str] = set()
+    for key, value in parse_qsl(body_str, keep_blank_values=True):
+        if key in seen:
+            return oauth_error(
+                "invalid_request", "Duplicate parameter in device authorization request"
+            )
+        seen.add(key)
+        form[key] = value
     storage = request.app.state.storage
     config = request.app.state.config
 

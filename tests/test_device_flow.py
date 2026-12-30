@@ -21,6 +21,22 @@ async def start_device_flow(client_app, *, client_id="client1", client_secret="s
     )
 
 
+async def test_device_duplicate_param_rejected(client_app):
+    import base64
+
+    basic = base64.b64encode(b"client1:s3cret").decode()
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        content="scope=read&scope=write",
+        headers={
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_request"
+
+
 async def poll_device_token(
     client_app, device_code: str, *, client_id="client1", client_secret="s3cret", headers=None
 ):

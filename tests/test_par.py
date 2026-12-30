@@ -14,7 +14,7 @@ import json
 import secrets
 from urllib.parse import parse_qs, urlparse
 
-from tests.helpers import PKCE_CHALLENGE, login_session, post_token, seed_client
+from tests.helpers import PKCE_CHALLENGE, login_session, post_token, reseed_client, seed_client
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -294,3 +294,41 @@ async def test_claims_request_from_par_stored(client_app):
 
     stored = await client_app.storage.get_authorization_code(code)
     assert stored.claims_request == json.dumps(claims)
+
+
+async def test_par_request_uri_param_rejected(client_app):
+    resp = await client_app.post(
+        "/oauth/par",
+        content="client_id=client1&response_type=code&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Ax",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_request"
+
+
+async def test_par_private_key_jwt_accepts_three_audiences(client_app):
+    from oauth2_server.services.client_assertion import JWT_BEARER_ASSERTION_TYPE
+    from tests.helpers import generate_rsa_keypair, make_client_assertion
+
+    pem, jwks = generate_rsa_keypair()
+    await reseed_client(
+        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
+    )
+    for aud in (
+        "https://auth.example.com",
+        "https://auth.example.com/oauth/token",
+        "https://auth.example.com/oauth/par",
+    ):
+        assertion = make_client_assertion(
+            "client1", pem, "RS256", aud=aud, headers={"kid": "client-key-1"}
+        )
+        resp = await client_app.post(
+            "/oauth/par",
+            content=(
+                "client_id=client1&response_type=code&client_assertion_type="
+                + JWT_BEARER_ASSERTION_TYPE
+                + f"&client_assertion={assertion}"
+            ),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert resp.status_code == 201, (aud, resp.text)

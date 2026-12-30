@@ -164,7 +164,10 @@ async def test_private_key_jwt_rejects_hs256_alg(client_app):
     assertion = make_client_assertion("client1", CLIENT_SECRET_JWT_SECRET, "HS256")
     resp = await post_token(client_app, assertion_form(assertion))
     assert resp.status_code == 401, resp.text
-    assert resp.json()["error_description"] == "private_key_jwt requires RS256 algorithm"
+    assert (
+        resp.json()["error_description"]
+        == "private_key_jwt requires RS256, PS256 or ES256 algorithm"
+    )
 
 
 async def test_private_key_jwt_private_jwk_rejected(client_app):
@@ -926,3 +929,86 @@ async def test_private_key_jwt_jwks_uri_document_missing_keys_rejected(client_ap
     description = resp.json()["error_description"]
     assert description == "jwks_uri returned an invalid JWKS document"
     assert "client.example" not in description
+
+
+def _generate_ec_keypair(kid="ec-key-1"):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    jwk = jwt.algorithms.ECAlgorithm.to_jwk(key.public_key(), as_dict=True)
+    jwk["kid"] = kid
+    return pem, {"keys": [jwk]}
+
+
+async def test_private_key_jwt_es256_accepted(client_app):
+    pem, jwks = _generate_ec_keypair()
+    await reseed_client(
+        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
+    )
+    assertion = make_client_assertion("client1", pem, "ES256", headers={"kid": "ec-key-1"})
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_private_key_jwt_ps256_accepted(client_app):
+    pem, jwks = generate_rsa_keypair()
+    await reseed_client(
+        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
+    )
+    assertion = make_client_assertion("client1", pem, "PS256", headers={"kid": "client-key-1"})
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_private_key_jwt_aud_issuer_accepted(client_app):
+    pem, jwks = generate_rsa_keypair()
+    await reseed_client(
+        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
+    )
+    assertion = make_client_assertion(
+        "client1", pem, "RS256", aud="https://auth.example.com", headers={"kid": "client-key-1"}
+    )
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_token_endpoint_rejects_par_audience(client_app):
+    pem, jwks = generate_rsa_keypair()
+    await reseed_client(
+        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
+    )
+    assertion = make_client_assertion(
+        "client1",
+        pem,
+        "RS256",
+        aud="https://auth.example.com/oauth/par",
+        headers={"kid": "client-key-1"},
+    )
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error"] == "invalid_client"
+
+
+async def test_private_key_jwt_private_ec_jwk_rejected(client_app):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    jwk = jwt.algorithms.ECAlgorithm.to_jwk(key, as_dict=True)
+    jwk["kid"] = "ec-key-1"
+    await reseed_client(
+        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps({"keys": [jwk]})
+    )
+    assertion = make_client_assertion("client1", pem, "ES256", headers={"kid": "ec-key-1"})
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error"] == "invalid_client"
