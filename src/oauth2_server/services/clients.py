@@ -357,12 +357,18 @@ class ClientService:
         event_bus: EventBus | None = None,
         *,
         issuer: str | None = None,
+        mtls_base: str | None = None,
         jwks_cache: JwksCache | None = None,
         jti_guard: JtiReplayGuard | None = None,
     ):
         self._storage = storage
         self._event_bus = event_bus
         self._issuer = issuer
+        # RFC 8705 §5: the advertised mTLS endpoint base (`mtls_endpoint_aliases`)
+        # when discovery publishes it (trusted proxy + configured base URL). A
+        # JWT assertion may name the advertised token endpoint URL as its
+        # audience when the client authenticates over that alias.
+        self._mtls_base = mtls_base
         self._jwks_cache = jwks_cache
         self._jti_guard = jti_guard
         # Set per `authenticate()` call from the proxy's mTLS headers and
@@ -386,6 +392,11 @@ class ClientService:
             state.storage,
             state.event_bus,
             issuer=state.config.issuer,
+            mtls_base=(
+                state.config.mtls_endpoint_base_url.rstrip("/")
+                if state.config.trust_proxy_headers and state.config.mtls_endpoint_base_url
+                else None
+            ),
             jwks_cache=state.jwks_cache,
             jti_guard=state.jti_guard,
         )
@@ -547,16 +558,22 @@ class ClientService:
             raise OAuthError("invalid_client", "Missing client_assertion")
 
         jwks = await resolve_client_jwks(client, self._jwks_cache)
+        issuer_base = self._issuer.rstrip("/")
+        audiences = list(extra_audiences)
+        if self._mtls_base is not None:
+            # RFC 8705 §5: discovery advertises the mTLS token endpoint alias,
+            # so a JWT assertion may name it as its audience too.
+            audiences.append(f"{self._mtls_base}/oauth/token")
         validate_client_assertion(
             client,
             assertion,
             # Every route accepts the issuer and token endpoint. Only
             # the PAR route passes its own URL as an additional audience.
-            self._issuer.rstrip("/") + "/oauth/token",
+            issuer_base + "/oauth/token",
             jwks=jwks,
             guard=self._jti_guard,
-            issuer=self._issuer.rstrip("/"),
-            extra_audiences=extra_audiences,
+            issuer=issuer_base,
+            extra_audiences=tuple(audiences),
         )
 
     async def _authenticate_self_signed_tls(self, client: Client, thumbprint: str | None) -> None:

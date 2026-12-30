@@ -17,7 +17,7 @@ import html
 import secrets
 import uuid
 from datetime import timedelta
-from urllib.parse import parse_qsl, quote
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -26,6 +26,7 @@ from oauth2_server import clock
 from oauth2_server.csrf import FORM_FIELD, csrf_request_ok, session_csrf_token
 from oauth2_server.errors import OAuthError, oauth_error
 from oauth2_server.models import DeviceAuthorization
+from oauth2_server.routes.par import form_request_pairs
 from oauth2_server.routes.token import client_auth_failure_response
 from oauth2_server.services.clients import ClientService
 from oauth2_server.services.csrf import require_same_origin
@@ -57,18 +58,17 @@ def _normalize_user_code(raw: str) -> str:
 
 @router.post("/device_authorization")
 async def device_authorization(request: Request) -> JSONResponse:
-    try:
-        body_str = (await request.body()).decode("utf-8")
-    except UnicodeDecodeError:
-        return oauth_error("invalid_request", "Invalid device authorization request body encoding")
+    pairs, error_description = await form_request_pairs(
+        request, "Invalid device authorization request body encoding"
+    )
+    if pairs is None:
+        return oauth_error("invalid_request", error_description or "")
     form: dict[str, str] = {}
-    seen: set[str] = set()
-    for key, value in parse_qsl(body_str, keep_blank_values=True):
-        if key in seen:
+    for key, value in pairs:
+        if key in form:
             return oauth_error(
                 "invalid_request", "Duplicate parameter in device authorization request"
             )
-        seen.add(key)
         form[key] = value
     storage = request.app.state.storage
     config = request.app.state.config

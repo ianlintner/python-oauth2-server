@@ -972,6 +972,9 @@ async def test_private_key_jwt_without_kid_uses_matching_family(client_app, alg)
     ec_pem, ec_jwks = _generate_ec_keypair()
     if alg == "ES256":
         pem, keys = ec_pem, rsa_jwks["keys"] + ec_jwks["keys"]
+    elif alg == "PS256":
+        rsa_jwks["keys"][0].pop("alg", None)
+        pem, keys = rsa_pem, ec_jwks["keys"] + rsa_jwks["keys"]
     else:
         pem, keys = rsa_pem, ec_jwks["keys"] + rsa_jwks["keys"]
     await reseed_client(
@@ -1000,11 +1003,13 @@ async def test_client_secret_jwt_par_audiences_are_endpoint_specific(client_app)
     assert resp.json()["error"] == "invalid_client"
 
 
+async def _reseed_pk(client_app, jwks):
+    await reseed_client(client_app, token_endpoint_auth_method="private_key_jwt", jwks=jwks)
+
+
 async def test_private_key_jwt_es256_accepted(client_app):
     pem, jwks = _generate_ec_keypair()
-    await reseed_client(
-        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
-    )
+    await _reseed_pk(client_app, json.dumps(jwks))
     assertion = make_client_assertion("client1", pem, "ES256", headers={"kid": "ec-key-1"})
     resp = await post_token(client_app, assertion_form(assertion))
     assert resp.status_code == 200, resp.text
@@ -1012,41 +1017,42 @@ async def test_private_key_jwt_es256_accepted(client_app):
 
 async def test_private_key_jwt_ps256_accepted(client_app):
     pem, jwks = generate_rsa_keypair()
-    await reseed_client(
-        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
-    )
+    jwks["keys"][0].pop("alg", None)  # unpinned RSA key may verify PS256
+    await _reseed_pk(client_app, json.dumps(jwks))
     assertion = make_client_assertion("client1", pem, "PS256", headers={"kid": "client-key-1"})
     resp = await post_token(client_app, assertion_form(assertion))
     assert resp.status_code == 200, resp.text
 
 
-async def test_private_key_jwt_aud_issuer_accepted(client_app):
-    pem, jwks = generate_rsa_keypair()
-    await reseed_client(
-        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
-    )
-    assertion = make_client_assertion(
-        "client1", pem, "RS256", aud="https://auth.example.com", headers={"kid": "client-key-1"}
-    )
-    resp = await post_token(client_app, assertion_form(assertion))
-    assert resp.status_code == 200, resp.text
-
-
-async def test_token_endpoint_rejects_par_audience(client_app):
-    pem, jwks = generate_rsa_keypair()
-    await reseed_client(
-        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
-    )
-    assertion = make_client_assertion(
-        "client1",
-        pem,
-        "RS256",
-        aud="https://auth.example.com/oauth/par",
-        headers={"kid": "client-key-1"},
-    )
+async def test_private_key_jwt_key_policy_rejects_ineligible_rsa(client_app):
+    pem, jwks = generate_rsa_keypair()  # JWK pins alg="RS256"
+    await _reseed_pk(client_app, json.dumps(jwks))
+    assertion = make_client_assertion("client1", pem, "PS256", headers={"kid": "client-key-1"})
     resp = await post_token(client_app, assertion_form(assertion))
     assert resp.status_code == 401, resp.text
-    assert resp.json()["error"] == "invalid_client"
+    assert resp.json()["error_description"] == "Client JWKS key is not suitable for PS256"
+    key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
+    jwk["kid"] = "small-key-1"
+    await _reseed_pk(client_app, json.dumps({"keys": [jwk]}))
+    assertion = make_client_assertion("client1", pem, "RS256", headers={"kid": "small-key-1"})
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error_description"] == "Client JWKS key is not suitable for RS256"
+
+
+async def test_private_key_jwt_token_audience_is_issuer_only(client_app):
+    pem, jwks = generate_rsa_keypair()
+    await _reseed_pk(client_app, json.dumps(jwks))
+    issuer = TOKEN_ENDPOINT.rsplit("/oauth/token", 1)[0]
+    hdr = {"kid": "client-key-1"}
+    for aud, expected in ((issuer, 200), (f"{issuer}/oauth/par", 401)):
+        a = make_client_assertion("client1", pem, "RS256", aud=aud, headers=hdr)
+        resp = await post_token(client_app, assertion_form(a))
+        assert resp.status_code == expected, (aud, resp.text)
 
 
 async def test_private_key_jwt_private_ec_jwk_rejected(client_app):
@@ -1054,15 +1060,11 @@ async def test_private_key_jwt_private_ec_jwk_rejected(client_app):
 
     key = ec.generate_private_key(ec.SECP256R1())
     pem = key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     )
     jwk = jwt.algorithms.ECAlgorithm.to_jwk(key, as_dict=True)
     jwk["kid"] = "ec-key-1"
-    await reseed_client(
-        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps({"keys": [jwk]})
-    )
+    await _reseed_pk(client_app, json.dumps({"keys": [jwk]}))
     assertion = make_client_assertion("client1", pem, "ES256", headers={"kid": "ec-key-1"})
     resp = await post_token(client_app, assertion_form(assertion))
     assert resp.status_code == 401, resp.text

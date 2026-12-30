@@ -534,3 +534,31 @@ async def test_device_verify_page_shows_client_scope_and_account(client_app):
     assert "<dt>Account</dt>" in text
     assert "user_rfc" in text
     assert 'name="csrf_token"' in text
+
+
+async def test_device_body_media_type_and_encoding(client_app):
+    import base64
+
+    auth = f"Basic {base64.b64encode(b'client1:s3cret').decode()}"
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        files={"scope": (None, "read")},
+        headers={"Authorization": auth},
+    )
+    assert resp.status_code == 200, resp.text
+    stored = await client_app.storage.get_device_authorization_by_device_code(
+        resp.json()["device_code"]
+    )
+    assert stored.scope == "read"
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        content='{"scope": "read"}',
+        headers={"Authorization": auth, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        content="scope=read&client_id=%ff",
+        headers={"Authorization": auth, "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text

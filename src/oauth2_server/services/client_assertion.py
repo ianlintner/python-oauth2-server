@@ -206,6 +206,46 @@ def rsa_key_from_jwks(
 
 _PRIVATE_JWK_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth"})
 
+# RFC 7518 §3.3 / §3.5: RSA modulus floor for RS256/PS256 verification keys.
+_MIN_RSA_BITS = 2048
+
+
+def _jwk_use_allows_alg(k: dict, alg: str) -> bool:
+    """Apply RFC 7517 §4.2/§4.3 key-use metadata and the JWK `alg` pin.
+
+    A key that declares a different `alg`, a `use` other than `sig`, or a
+    `key_ops` list that omits `verify` must not be selected for `alg`.
+    Absent fields are unconstrained (RFC 7517 makes them optional).
+    """
+    pinned = k.get("alg")
+    if pinned is not None and pinned != alg:
+        return False
+    use = k.get("use")
+    if use is not None and use != "sig":
+        return False
+    key_ops = k.get("key_ops")
+    if key_ops is not None and (not isinstance(key_ops, list) or "verify" not in key_ops):
+        return False
+    return True
+
+
+def _jwk_family_matches(k: dict, alg: str) -> bool:
+    if alg in ("RS256", "PS256"):
+        return k.get("kty") == "RSA"
+    return k.get("kty") == "EC" and k.get("crv") == "P-256"
+
+
+def _rsa_modulus_bits(jwk: dict) -> int | None:
+    """Bit length of the JWK's `n` modulus, or None when it is absent/invalid."""
+    n_b64 = jwk.get("n")
+    if not isinstance(n_b64, str) or not n_b64:
+        return None
+    try:
+        raw = jwt.utils.base64url_decode(n_b64.encode("ascii"))
+    except Exception:
+        return None
+    return int.from_bytes(raw, "big").bit_length() if raw else 0
+
 
 def verification_key_from_jwks(
     jwks: dict | None,
@@ -215,9 +255,16 @@ def verification_key_from_jwks(
     error: str = "invalid_client",
     context: str = "",
 ):
-    """Select the JWKS key the JWT header points at (by `kid`, else the first
-    key of the `kty`/`crv` the `alg` requires) and build a PyJWT verification
-    key. Rejects unsupported algs and any JWK carrying private material."""
+    """Select the JWKS key the JWT header points at and build a PyJWT
+    verification key.
+
+    Selection is policy-bound: a JWK is only eligible when its family/curve
+    matches `alg`, its `alg`/`use`/`key_ops` metadata permits verifying with
+    `alg`, and for RSA its modulus is at least `_MIN_RSA_BITS`. A matching
+    `kid` that fails the policy is rejected (never skipped to another key);
+    without `kid` the first eligible key wins. Any JWK carrying private
+    material is rejected outright.
+    """
     if not isinstance(alg, str) or alg not in ASYMMETRIC_ASSERTION_ALGS:
         raise OAuthError(error, f"Unsupported client_assertion algorithm{context}")
     if jwks is None:
@@ -226,32 +273,39 @@ def verification_key_from_jwks(
     if not isinstance(keys, list):
         raise OAuthError(error, "Client JWKS missing 'keys' array")
 
-    def _matches(k: object) -> bool:
-        if not isinstance(k, dict):
+    def _eligible(k: object) -> bool:
+        if not isinstance(k, dict) or _PRIVATE_JWK_FIELDS.intersection(k):
+            return False
+        if not _jwk_family_matches(k, alg):
+            return False
+        if not _jwk_use_allows_alg(k, alg):
             return False
         if alg in ("RS256", "PS256"):
-            return k.get("kty") == "RSA"
-        return k.get("kty") == "EC" and k.get("crv") == "P-256"
+            bits = _rsa_modulus_bits(k)
+            return bits is not None and bits >= _MIN_RSA_BITS
+        return True
 
-    if kid is not None:
-        match = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid), None)
-        if match is None:
-            raise OAuthError(error, f"No matching kid in client JWKS{context}")
-        if not _matches(match):
-            raise OAuthError(error, f"Client JWKS key is not suitable for {alg}{context}")
-    else:
-        match = next((k for k in keys if _matches(k)), None)
-        if match is None:
-            label = "RSA" if alg in ("RS256", "PS256") else "EC"
-            raise OAuthError(error, f"No {label} key found in client JWKS{context}")
-
-    if _PRIVATE_JWK_FIELDS.intersection(match):
-        raise OAuthError(
+    def _private_error() -> OAuthError:
+        return OAuthError(
             error,
             "Client JWKS key is not an RSA public key"
             if alg in ("RS256", "PS256")
             else "Client JWKS key is not an EC P-256 public key",
         )
+
+    if kid is not None:
+        match = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid), None)
+        if match is None:
+            raise OAuthError(error, f"No matching kid in client JWKS{context}")
+        if _PRIVATE_JWK_FIELDS.intersection(match):
+            raise _private_error()
+        if not _eligible(match):
+            raise OAuthError(error, f"Client JWKS key is not suitable for {alg}{context}")
+    else:
+        match = next((k for k in keys if _eligible(k)), None)
+        if match is None:
+            label = "RSA" if alg in ("RS256", "PS256") else "EC"
+            raise OAuthError(error, f"No {label} key found in client JWKS{context}")
     try:
         key = (RSAAlgorithm if alg in ("RS256", "PS256") else ECAlgorithm).from_jwk(match)
     except Exception as exc:

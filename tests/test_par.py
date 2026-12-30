@@ -314,21 +314,59 @@ async def test_par_private_key_jwt_accepts_three_audiences(client_app):
     await reseed_client(
         client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
     )
-    for aud in (
-        "https://auth.example.com",
-        "https://auth.example.com/oauth/token",
-        "https://auth.example.com/oauth/par",
-    ):
+    base = "https://auth.example.com"
+    for aud in (base, f"{base}/oauth/token", f"{base}/oauth/par"):
         assertion = make_client_assertion(
             "client1", pem, "RS256", aud=aud, headers={"kid": "client-key-1"}
         )
+        content = (
+            f"client_id=client1&response_type=code&client_assertion_type={JWT_BEARER_ASSERTION_TYPE}"
+            f"&client_assertion={assertion}"
+        )
         resp = await client_app.post(
             "/oauth/par",
-            content=(
-                "client_id=client1&response_type=code&client_assertion_type="
-                + JWT_BEARER_ASSERTION_TYPE
-                + f"&client_assertion={assertion}"
-            ),
+            content=content,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         assert resp.status_code == 201, (aud, resp.text)
+
+
+async def test_par_mtls_alias_audiences(client_app):
+    from oauth2_server.services.client_assertion import JWT_BEARER_ASSERTION_TYPE
+    from tests.conftest import build_client_app
+    from tests.helpers import generate_rsa_keypair, make_client_assertion
+
+    pem, jwks = generate_rsa_keypair()
+    mtls = "https://mtls.auth.example"
+    cfg = {"trust_proxy_headers": True, "mtls_endpoint_base_url": mtls}
+    async with build_client_app(cfg) as mtls_app:
+        await reseed_client(
+            mtls_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps(jwks)
+        )
+        jba = JWT_BEARER_ASSERTION_TYPE
+        hdr = {"kid": "client-key-1"}
+        form = f"client_id=client1&response_type=code&client_assertion_type={jba}"
+        par_h = {"Content-Type": "application/x-www-form-urlencoded"}
+        for aud in (f"{mtls}/oauth/par", f"{mtls}/oauth/token"):
+            a = make_client_assertion("client1", pem, "RS256", aud=aud, headers=hdr)
+            c = f"{form}&client_assertion={a}"
+            resp = await mtls_app.post("/oauth/par", content=c, headers=par_h)
+            assert resp.status_code == 201, (aud, resp.text)
+        for aud, expected in ((f"{mtls}/oauth/par", 401), (f"{mtls}/oauth/token", 200)):
+            a = make_client_assertion("client1", pem, "RS256", aud=aud, headers=hdr)
+            data = dict(
+                grant_type="client_credentials", client_assertion_type=jba, client_assertion=a
+            )
+            resp = await mtls_app.post("/oauth/token", data=data)
+            assert resp.status_code == expected, resp.text
+
+
+async def test_par_body_media_type_and_encoding(client_app):
+    json_h = {"Content-Type": "application/json"}
+    resp = await client_app.post("/oauth/par", content='{"client_id": "client1"}', headers=json_h)
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text
+    bad = {"Content-Type": "application/x-www-form-urlencoded"}
+    resp = await client_app.post(
+        "/oauth/par", content="client_id=client1&response_type=code&client_id=%ff", headers=bad
+    )
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text
