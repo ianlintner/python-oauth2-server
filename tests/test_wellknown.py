@@ -84,6 +84,24 @@ async def test_discovery_advertises_jwt_auth_methods(client_app):
     ]
 
 
+@pytest.mark.parametrize("document", ["openid-configuration", "oauth-authorization-server"])
+@pytest.mark.parametrize("endpoint", ["token", "introspection", "revocation"])
+async def test_discovery_advertises_client_assertion_algorithms(client_app, document, endpoint):
+    resp = await client_app.get(f"/.well-known/{document}")
+    assert resp.status_code == 200
+    body = resp.json()
+    methods = body[f"{endpoint}_endpoint_auth_methods_supported"]
+    assert {"client_secret_jwt", "private_key_jwt"} <= set(methods)
+    assert sorted(body[f"{endpoint}_endpoint_auth_signing_alg_values_supported"]) == [
+        "ES256",
+        "HS256",
+        "PS256",
+        "RS256",
+    ]
+    # Request objects use a separate signing policy from client assertions.
+    assert body["request_object_signing_alg_values_supported"] == ["RS256"]
+
+
 async def test_discovery_advertises_par(client_app):
     resp = await client_app.get("/.well-known/openid-configuration")
     assert resp.status_code == 200

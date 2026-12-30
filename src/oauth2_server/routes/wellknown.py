@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from oauth2_server.keys import SigningKey, jwk_from_rs256_key
 from oauth2_server.security import decode_access_token, decode_unverified_claims
 from oauth2_server.services.claims_request import ClaimsSelection, select_userinfo_claims
+from oauth2_server.services.client_assertion import ASYMMETRIC_ASSERTION_ALGS
 from oauth2_server.services.dpop import (
     DpopError,
     DpopValidated,
@@ -101,6 +102,9 @@ def _discovery_body(
     has_rs256_key: bool,
     acr_values_supported: list[str],
 ) -> dict:
+    # RFC 8414 §2: client_secret_jwt uses HS256; private_key_jwt uses the
+    # assertion validator's allowlist, independent of the server's signing keys.
+    client_auth_algs = sorted(ASYMMETRIC_ASSERTION_ALGS | {"HS256"})
     return {
         "issuer": base,
         "authorization_endpoint": f"{base}/oauth/authorize",
@@ -154,11 +158,13 @@ def _discovery_body(
         # always require an authenticated client.
         "introspection_endpoint_auth_methods_supported": list(_CONFIDENTIAL_AUTH_METHODS),
         "revocation_endpoint_auth_methods_supported": list(_CONFIDENTIAL_AUTH_METHODS),
+        "token_endpoint_auth_signing_alg_values_supported": client_auth_algs,
+        "introspection_endpoint_auth_signing_alg_values_supported": client_auth_algs,
+        "revocation_endpoint_auth_signing_alg_values_supported": client_auth_algs,
         "authorization_response_iss_parameter_supported": True,
         "prompt_values_supported": ["none", "login", "consent", "select_account"],
-        # RFC 8725 §3.1: advertise only asymmetric signing algorithms. The
-        # JAR runtime still accepts client-specific HS256/none flows, but the
-        # public discovery document must not offer symmetric or unsigned algs.
+        # RFC 8725 §3.1: advertise only asymmetric algorithms for request
+        # objects, even though JAR accepts client-specific HS256/none flows.
         "request_object_signing_alg_values_supported": ["RS256"],
         # RFC 9470 step-up: only values this server can actually attest to
         # at login (divergence 42) — config-driven, default bronze.
