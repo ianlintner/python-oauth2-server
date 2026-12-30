@@ -1,13 +1,9 @@
 """RFC 9449 DPoP (Demonstrating Proof of Possession) — proof-JWT validation
 and single-process replay store.
 
-Ported from `validate_dpop_proof` and `DpopReplayStore`
-(`crates/oauth2-actix/src/handlers/dpop.rs` lines 21-239); see
-`.superpowers/sdd/research-dpop.md` `key_behaviors` for the exact
-validation order and error-description strings this module reproduces
-verbatim. This module only covers proof validation + replay detection —
-nonce issuance (`DpopNonceIssuer`), token-endpoint wiring, and cnf.jkt
-binding are separate, later ports.
+The token endpoint and UserInfo share proof validation and replay detection.
+UserInfo also verifies `ath` and the proof key against the access token.
+`DpopNonceIssuer` handles nonce issuance and verification.
 
 **Single-process only** — like `ParStore` (services/par.py) and
 `FixedWindowLimiter` (services/ratelimit.py), `DpopReplayStore` keeps replay
@@ -52,8 +48,7 @@ _REQUIRED_CLAIMS = ["htm", "htu", "iat", "jti"]
 
 
 class DpopError(Exception):
-    """Raised by `validate_dpop_proof` / `DpopReplayStore` to signal an RFC
-    9449 `invalid_dpop_proof` failure."""
+    """A proof validation, binding, replay or nonce error (RFC 9449)."""
 
     def __init__(self, error: str, description: str) -> None:
         self.error = error
@@ -71,15 +66,11 @@ def read_dpop_header(request: Request) -> str | None:
     directly and UTF-8-decodes the value itself instead of going through
     `.get`.
 
-    Shared by `routes/token.py` (POST /oauth/token) and `routes/introspect.py`
-    (POST /oauth/introspect) — both endpoints need the identical raw-header
-    read + non-UTF-8 detection, per research-dpop.md's `endpoints` entries
-    for each.
+    Shared by the token endpoint and UserInfo.
 
     Returns `None` when the header is absent. Raises `DpopError
     ("invalid_request", "DPoP header is not valid UTF-8")` when present but
-    undecodable — the caller turns that into the RFC 6749 §5.2 400
-    response, matching the Rust handler's `to_str()` failure path.
+    undecodable. The token endpoint returns 400; UserInfo returns 401.
     """
     for name, value in request.headers.raw:
         if name.lower() == b"dpop":
@@ -190,16 +181,14 @@ def validate_dpop_proof(
     replay_store: DpopReplayStore,
     *,
     access_token: str | None = None,
+    expected_jkt: str | None = None,
     nonce_issuer: DpopNonceIssuer | None = None,
 ) -> DpopValidated:
     """Validate a DPoP proof JWT per RFC 9449 §4.3.
 
-    Ported verbatim (order + error strings) from `validate_dpop_proof`
-    (`crates/oauth2-actix/src/handlers/dpop.rs` lines 164-239); see
-    `.superpowers/sdd/research-dpop.md` `key_behaviors`. Validation order:
-    header parse -> typ -> jwk presence -> thumbprint -> signature (with
-    htm/htu/iat/jti required, aud/exp unchecked) -> htm match -> htu match
-    -> ath (only when `access_token` is given) -> iat skew -> jti replay.
+    After signature and request checks, bind the proof to the presented
+    access token (`ath`) and its key (`expected_jkt`) before issuing a
+    nonce challenge, checking `iat` freshness or consuming the `jti`.
 
     `access_token` (divergence 50, phase 4c Task 4) is the access token the
     proof was presented ALONGSIDE — i.e. the resource server's case
@@ -209,9 +198,7 @@ def validate_dpop_proof(
     UTF-8 bytes (the claim comes off an attacker-supplied payload, so it may
     be non-ASCII, which makes `compare_digest` on `str` raise TypeError —
     same hazard and same fix as `services/clients.py::_secrets_equal`).
-    When `None` — the token (`routes/token.py`) and introspection
-    (`routes/introspect.py`) endpoints, which have no access token to bind
-    a proof to — `ath` is neither required nor checked, only carried
+    At the token endpoint `ath` is neither required nor checked, only carried
     through on `DpopValidated.ath`. The check sits before the replay-store
     insert so a rejected proof does not burn its `jti`.
 
@@ -289,6 +276,11 @@ def validate_dpop_proof(
                 "invalid_dpop_proof", "DPoP proof ath does not match the presented access token"
             )
 
+    # A proof by a different key must neither get a challenge nor consume a
+    # replay entry. Compare bytes because a non-ASCII str raises TypeError.
+    if expected_jkt is not None and not hmac.compare_digest(jkt.encode(), expected_jkt.encode()):
+        raise DpopError("invalid_token", "DPoP proof key does not match the access token binding")
+
     # Type checks both happen before ANY nonce/iat enforcement: a numeric
     # `iat` string or a non-str `nonce` stays `400 invalid_dpop_proof` even
     # when nonce mode is on.
@@ -300,14 +292,7 @@ def validate_dpop_proof(
         # can't smuggle a non-numeric-typed `iat` past this gate.
         raise DpopError("invalid_dpop_proof", "DPoP proof iat must be a number")
 
-    # A validly-signed proof can carry any JSON type for the optional
-    # `nonce` claim (e.g. `"nonce": 12345`). `DpopNonceIssuer.verify`
-    # (services/dpop_nonce.py) does `nonce + "=" * (-len(nonce) % 4)` on
-    # whatever it's handed — a non-str value raises an unhandled TypeError
-    # there instead of the intended `DpopError`, which would surface as an
-    # uncaught 500 on the token endpoint. Reject non-str nonces here so
-    # every downstream consumer of `DpopValidated.nonce` can assume `str |
-    # None`.
+    # Only string nonces can participate in the server nonce exchange.
     nonce = claims.get("nonce")
     if nonce is not None and not isinstance(nonce, str):
         raise DpopError("invalid_dpop_proof", "DPoP proof nonce must be a string")
@@ -320,7 +305,7 @@ def validate_dpop_proof(
     # OFF (`nonce_issuer is None`) the iat window below still rejects it as
     # `invalid_dpop_proof`.
     if nonce_issuer is not None:
-        # Local import: dpop_nonce.py imports DpopError/DpopValidated from
+        # Local import: dpop_nonce.py imports DpopValidated from
         # this module, so a top-level import here would be circular.
         from oauth2_server.services.dpop_nonce import DpopNonceError
 
@@ -329,9 +314,7 @@ def validate_dpop_proof(
         try:
             nonce_issuer.verify(nonce)
         except DpopNonceError as exc:
-            # Any verify rejection (missing, stale, malformed/wrong-length,
-            # HMAC mismatch) becomes a `use_dpop_nonce` challenge per RFC
-            # 9449 §8, never `invalid_dpop_proof`.
+            # RFC 9449 §8 permits a replacement on mismatch; we always send one.
             raise DpopError("use_dpop_nonce", exc.description) from exc
 
     iat = float(iat_claim)

@@ -220,6 +220,7 @@ def create_app(
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["DPoP-Nonce"],  # RFC 9449 §8: browser challenge and retry
         )
 
     app.add_middleware(

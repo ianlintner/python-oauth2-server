@@ -17,9 +17,8 @@ failure as "stale" vs "forged/malformed" by substring-matching the inner
 error's description text (`"expired"` / `"not yet valid"`), flagged as a
 fragility gotcha in research-dpop.md. This port instead raises a typed
 `DpopNonceError(kind, description)` with `kind in {"stale", "invalid"}`;
-RFC 9449 §8 requires that ANY rejection — stale, forged, malformed, wrong
-length, HMAC mismatch — is answered with a fresh `use_dpop_nonce` challenge,
-so both kinds map to the same `use_dpop_nonce` response.
+RFC 9449 §8 permits a new nonce for a mismatch. This server always sends
+one, mapping both kinds to `use_dpop_nonce`.
 """
 
 from __future__ import annotations
@@ -53,9 +52,7 @@ class DpopNonceError(Exception):
     `kind` is `"stale"` for a correctly-signed nonce outside the accepted
     bucket window, or `"invalid"` for anything forged or malformed — bad
     base64, wrong length, or a tag mismatch. Both kinds are surfaced as a
-    `use_dpop_nonce` challenge (RFC 9449 §8: every rejection gets a fresh
-    `DPoP-Nonce`), by `enforce_dpop_nonce` and by `validate_dpop_proof`'s
-    nonce gate.
+    `use_dpop_nonce` challenge by local policy.
     """
 
     def __init__(self, kind: str, description: str) -> None:
@@ -105,14 +102,14 @@ class DpopNonceIssuer:
 
     def verify(self, nonce: str) -> None:
         """Validate `nonce`. Raises `DpopNonceError` on any rejection."""
-        try:
-            padded = nonce + "=" * (-len(nonce) % 4)
-            raw = base64.urlsafe_b64decode(padded)
-        except (binascii.Error, ValueError) as exc:
-            raise DpopNonceError("invalid", "DPoP nonce is not valid base64url") from exc
-
-        if len(raw) != _NONCE_RAW_LEN:
+        # Exactly 24 bytes encode as 32 unpadded characters, with no spare
+        # bits. Reject padding, alternate alphabets and ignored characters
+        # before decoding: RFC 9449 §8 requires an exact match.
+        if len(nonce) != _NONCE_RAW_LEN * 4 // 3:
             raise DpopNonceError("invalid", "DPoP nonce has incorrect length")
+        if not _B64URL_RE.fullmatch(nonce):
+            raise DpopNonceError("invalid", "DPoP nonce is not valid base64url")
+        raw = base64.urlsafe_b64decode(nonce)
 
         bucket_bytes, tag = raw[:_BUCKET_LEN], raw[_BUCKET_LEN:]
         expected_tag = self._tag_for_bucket(bucket_bytes)
@@ -138,13 +135,9 @@ def use_dpop_nonce_response(issuer: DpopNonceIssuer, description: str) -> JSONRe
 def enforce_dpop_nonce(validated: DpopValidated, issuer: DpopNonceIssuer) -> JSONResponse | None:
     """Gate a validated DPoP proof on carrying a fresh server-issued nonce.
 
-    Ported from `enforce_dpop_nonce` (dpop.rs lines 124-150), called only
-    after `client.dpop_nonce_required` has already been checked by the
-    caller. Returns a `use_dpop_nonce` challenge response when the proof
-    has no nonce, a stale one, or one that is malformed/wrong-length/forged
-    — RFC 9449 §8 requires `400 use_dpop_nonce` + a fresh `DPoP-Nonce`
-    header on ANY rejection, including a forged nonce. Returns `None` when
-    the nonce is valid.
+    For a missing or rejected nonce this server always returns a challenge
+    with a replacement `DPoP-Nonce` (optional on mismatch per RFC 9449 §8).
+    Returns `None` when the nonce is valid.
     """
     if validated.nonce is None:
         return use_dpop_nonce_response(issuer, "DPoP proof must include a server-issued nonce")
@@ -152,9 +145,6 @@ def enforce_dpop_nonce(validated: DpopValidated, issuer: DpopNonceIssuer) -> JSO
     try:
         issuer.verify(validated.nonce)
     except DpopNonceError as exc:
-        # RFC 9449 §8: every rejection (missing, stale, malformed/wrong-
-        # length, HMAC mismatch) is a `use_dpop_nonce` challenge carrying a
-        # fresh nonce — never `invalid_dpop_proof`.
         return use_dpop_nonce_response(issuer, exc.description)
 
     return None

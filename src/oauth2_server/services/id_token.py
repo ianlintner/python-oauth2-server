@@ -70,7 +70,7 @@ def mint_id_token(
 
     `claims_selection` (divergence 59) is the OIDC Core §5.5 `claims` request
     distilled by `services/claims_request.py`. It only ever SUBTRACTS: a
-    claim whose requested `value`/`values` the actual value does not satisfy
+    voluntary claim whose `value`/`values` the actual value does not satisfy
     is dropped. It cannot add a claim the scope did not already permit, which
     is why it is applied last, over the scope-gated assignments above.
     """
@@ -98,7 +98,9 @@ def mint_id_token(
         if "profile" in scope_set:
             claims.preferred_username = user.username
     if claims_selection is not None:
-        for name in ("acr", "auth_time", "email", "preferred_username"):
+        # Preserve the original login time whenever supplied. It is mandatory
+        # with max_age (OIDC Core §3.1.2.1), not a filterable profile claim.
+        for name in ("acr", "email", "preferred_username"):
             value = getattr(claims, name)
             if value is not None and not claims_selection.allows(name, value):
                 setattr(claims, name, None)

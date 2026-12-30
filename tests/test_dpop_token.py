@@ -127,10 +127,13 @@ async def test_nonce_required_client_bootstrap(client_app):
     assert claims["cnf"]["jkt"] == jwk_thumbprint(pub_jwk)
 
 
-async def test_forged_nonce_gets_use_dpop_nonce_with_fresh_nonce(client_app):
+@pytest.mark.parametrize(
+    "alter", [_flip_tag_bit, lambda value: value + "="], ids=["tag", "padding"]
+)
+async def test_invalid_nonce_gets_use_dpop_nonce_with_fresh_nonce(client_app, alter):
     await _seed_nonce_required_client(client_app)
     real_nonce = client_app.app.state.dpop_nonce_issuer.issue()
-    forged_nonce = _flip_tag_bit(real_nonce)
+    forged_nonce = alter(real_nonce)
 
     proof, _ = make_dpop_proof(TOKEN_URL, "POST", nonce=forged_nonce)
     resp = await post_token(
@@ -140,9 +143,7 @@ async def test_forged_nonce_gets_use_dpop_nonce_with_fresh_nonce(client_app):
         headers={"DPoP": proof},
     )
 
-    # RFC 9449 §8: a forged/malformed nonce is answered `use_dpop_nonce` +
-    # a fresh DPoP-Nonce header (same challenge as missing/stale), never
-    # `invalid_dpop_proof`.
+    # This server always offers a replacement on nonce mismatch (RFC 9449 §8).
     assert resp.status_code == 400
     assert resp.json()["error"] == "use_dpop_nonce"
     assert "DPoP-Nonce" in resp.headers
@@ -367,15 +368,7 @@ async def test_discovery_advertises_dpop_algs(client_app):
     assert resp.json()["dpop_signing_alg_values_supported"] == ["ES256", "RS256"]
 
 
-# --- POST /oauth/introspect DPoP jkt binding (RFC 9449 §7.1) ---------------
-#
-# `routes/introspect.py` wiring: after locating an active token, its access
-# token's claims are decoded unverified to check for `cnf.jkt`. When present,
-# the introspection request itself must carry a valid, matching DPoP proof
-# (validated against the *introspection* URL, not the token URL) — missing
-# header / invalid proof / jkt mismatch all collapse to `{"active": false}`.
-# `token_type` stays "Bearer" even on a successful DPoP-bound introspection
-# (Rust parity quirk); only `cnf` is echoed back on success.
+# --- POST /oauth/introspect reports the binding to the resource server (§6.2) ---
 
 
 async def _post_introspect(
@@ -402,13 +395,14 @@ async def _issue_dpop_bound_access_token(client_app, key=None) -> tuple[str, dic
     return resp.json()["access_token"], pub_jwk
 
 
-async def test_introspect_jkt_bound_token_requires_proof(client_app):
-    access_token, _pub_jwk = await _issue_dpop_bound_access_token(client_app)
-
+async def test_introspect_jkt_bound_token_without_proof(client_app):
+    access_token, pub_jwk = await _issue_dpop_bound_access_token(client_app)
     resp = await _post_introspect(client_app, access_token)
-
     assert resp.status_code == 200
-    assert resp.json() == {"active": False}
+    body = resp.json()
+    assert body["active"] is True
+    assert body["token_type"] == "DPoP"
+    assert body["cnf"] == {"jkt": jwk_thumbprint(pub_jwk)}
 
 
 async def test_introspect_with_matching_proof_active_true_and_cnf(client_app):
@@ -425,30 +419,21 @@ async def test_introspect_with_matching_proof_active_true_and_cnf(client_app):
     assert body["cnf"]["jkt"] == jwk_thumbprint(pub_jwk)
 
 
-async def test_introspect_with_wrong_key_proof_inactive(client_app):
-    bound_key = generate_dpop_key()
-    access_token, _pub_jwk = await _issue_dpop_bound_access_token(client_app, bound_key)
+async def test_introspect_bound_token_requires_authenticated_owner(client_app):
+    access_token, _ = await _issue_dpop_bound_access_token(client_app)
+    proof, _ = make_dpop_proof(INTROSPECT_URL, "POST")
+    unauthenticated = await _post_introspect(
+        client_app, access_token, basic_auth=None, headers={"DPoP": proof}
+    )
+    assert unauthenticated.status_code == 401
+    assert unauthenticated.json()["error"] == "invalid_client"
 
-    wrong_key = generate_dpop_key()
-    introspect_proof, _ = make_dpop_proof(INTROSPECT_URL, "POST", wrong_key)
-    resp = await _post_introspect(client_app, access_token, headers={"DPoP": introspect_proof})
-
-    assert resp.status_code == 200
-    assert resp.json() == {"active": False}
-
-
-async def test_introspect_rejects_proof_minted_for_token_endpoint(client_app):
-    """Cross-endpoint proof confusion (classic DPoP pitfall): a proof whose
-    htu targets /oauth/token must NOT satisfy introspection's binding check —
-    same key, same client, wrong htu → {"active": false}."""
-    key = generate_dpop_key()
-    access_token, _pub_jwk = await _issue_dpop_bound_access_token(client_app, key)
-
-    token_endpoint_proof, _ = make_dpop_proof(TOKEN_URL, "POST", key)
-    resp = await _post_introspect(client_app, access_token, headers={"DPoP": token_endpoint_proof})
-
-    assert resp.status_code == 200
-    assert resp.json() == {"active": False}
+    await _seed_nonce_required_client(client_app)
+    other = await _post_introspect(
+        client_app, access_token, basic_auth=("dpop-client", "dpop-secret")
+    )
+    assert other.status_code == 200
+    assert other.json() == {"active": False}
 
 
 async def test_introspect_unbound_token_unaffected(client_app):
@@ -463,6 +448,7 @@ async def test_introspect_unbound_token_unaffected(client_app):
     assert introspect_resp.status_code == 200, introspect_resp.text
     body = introspect_resp.json()
     assert body["active"] is True
+    assert body["token_type"] == "Bearer"
     assert "cnf" not in body
 
 

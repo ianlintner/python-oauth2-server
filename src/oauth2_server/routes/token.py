@@ -18,7 +18,7 @@ source this is ported from):
   observe a decode failure the way Rust's `HeaderValue::to_str()` (which
   requires valid UTF-8) does. To reproduce that check, `_read_dpop_header`
   (an alias for `services.dpop.read_dpop_header`, shared with
-  `routes/introspect.py`) reads `request.headers.raw` directly and
+  `routes/wellknown.py`) reads `request.headers.raw` directly and
   UTF-8-decodes the value itself instead of going through `.get`.
 - **Client auth runs BEFORE DPoP proof validation** (Rust validates the
   proof first). Deliberate ordering divergence: an unauthenticated caller

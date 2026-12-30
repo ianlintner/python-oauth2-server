@@ -366,17 +366,13 @@ def _enforce_token_binding(
     carry no binding, exactly as at introspection.
 
     ``nonce_issuer`` (RFC 9449 §9 — D6): when supplied, the proof's nonce is
-    verified INSIDE `validate_dpop_proof` — before the ±300s ``iat`` window
+    verified after key binding in `validate_dpop_proof`, before the ``iat`` window
     and before the replay-store insert — so a missing/stale/forged nonce
     yields a 401 ``use_dpop_nonce`` + fresh ``DPoP-Nonce`` (the resource-server
     shape), not ``invalid_token``. ``None`` preserves the nonce-OFF path.
 
-    Each failure carries a DISTINCT `error_description`. That is deliberate
-    and safe here: unlike introspection (an unauthenticated-ish oracle that
-    collapses everything to `{"active": false}`), reaching this code already
-    required presenting a live access token, so the caller learns nothing
-    about a token they do not already hold. The descriptions never echo the
-    expected `jkt`/thumbprint.
+    Reaching this code requires a live access token. Error descriptions
+    distinguish binding failures but never echo the expected thumbprint.
     """
     cnf = decode_unverified_claims(token_str).get("cnf")
     if not isinstance(cnf, dict):
@@ -417,12 +413,12 @@ def _enforce_token_binding(
                 request.method,
                 config.issuer.rstrip("/") + "/oauth/userinfo",
                 # The SHARED per-app replay store (`app.state.dpop_replay`),
-                # the same one the token and introspection endpoints use, so
-                # a proof is single-use across every endpoint.
+                # also used by the token endpoint.
                 request.app.state.dpop_replay,
                 # Divergence 50: `ath` is required here, bound to the token
                 # exactly AS PRESENTED in the Authorization header.
                 access_token=token_str,
+                expected_jkt=jkt,
                 nonce_issuer=nonce_issuer,
             )
         except DpopError as exc:
@@ -433,18 +429,9 @@ def _enforce_token_binding(
                     ),
                     None,
                 )
+            if exc.error == "invalid_token":
+                return _dpop_invalid_token_response(exc.description), None
             return _dpop_invalid_token_response("DPoP proof validation failed"), None
-
-        # Compare UTF-8 bytes: `jkt` came off an unverified decode and may be
-        # non-ASCII, which makes `hmac.compare_digest` raise TypeError on
-        # `str` — same hazard/fix as `routes/introspect.py` (Task 3).
-        if not hmac.compare_digest(validated.jkt.encode("utf-8"), jkt.encode("utf-8")):
-            return (
-                _dpop_invalid_token_response(
-                    "DPoP proof key does not match the access token binding"
-                ),
-                None,
-            )
 
     thumb = cnf.get("x5t#S256")
     if isinstance(thumb, str) and thumb:

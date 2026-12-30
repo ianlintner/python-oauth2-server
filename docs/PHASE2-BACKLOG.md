@@ -342,10 +342,10 @@ for a future Phase 3c/3d hardening pass, not as bugs introduced by the port:
   resource-server-side proof binding at protected resources other than this AS) is never computed or
   required on any DPoP proof.
   **Done (4c):** Task 4 (commit `cd1ec3f`, divergence 50) — `ath` is computed and REQUIRED on
-  every proof presented at `/oauth/userinfo`; token/introspect proofs still ignore it.
+  every proof presented at `/oauth/userinfo`; token endpoint proofs do not require it.
 - **No resource-side DPoP at userinfo** — `GET /oauth/userinfo` accepts a plain `Bearer` token even
   when the underlying access token is `cnf`-bound; only `/oauth/token` (binding) and
-  `/oauth/introspect` (binding enforcement) are DPoP-aware.
+  `/oauth/introspect` (binding metadata) are DPoP-aware.
   **Done (4c):** Task 4 (commit `cd1ec3f`, divergences 51/49) — `/oauth/userinfo` accepts
   `Authorization: DPoP` and enforces `cnf.jkt` (and `cnf.x5t#S256`); unbound tokens keep Bearer.
 - **No `dpop_jkt` at authorize/PAR** — RFC 9449 §10 lets a client pre-declare the DPoP key it intends
@@ -391,13 +391,10 @@ for a future Phase 3c/3d hardening pass, not as bugs introduced by the port:
   **Done (4c):** Task 6 (commit `66d174e`, divergence 55) — `act` now nests per RFC 8693 §4.1; the
   same client re-exchanging collapses instead of nesting, and chains deeper than 10 are
   `invalid_request`.
-- **Introspection via a refresh-token value skips the `cnf` binding check** — `POST /oauth/introspect`
-  decodes the PRESENTED `token` value for its unverified-claims `cnf` lookup (`routes/introspect.py`);
-  when that value is an opaque refresh token rather than the JWT access token, `jwt.decode` fails, so
-  `cnf`/`jkt` come back empty and the whole DPoP-binding-required block is skipped even though the
-  underlying access token IS cnf-bound. Sibling of the refresh-grant `cnf`-carry gap above (a
-  refresh-token holder can already mint a fresh bound access token via the refresh grant without a
-  proof) — already called out inline in `routes/introspect.py`, recorded here for the doc-level ledger.
+- **Introspection reports the presented token's binding** — authenticated, authorized
+  `POST /oauth/introspect` returns `token_type: "DPoP"` and `cnf.jkt` for an active DPoP-bound
+  access token without requiring the holder's proof (RFC 9449 §6.2). An opaque refresh token
+  has no readable `cnf` and does not inherit the associated access token's binding metadata.
 - **RFC 9728 OAuth protected-resource metadata not ported** — Rust discovery advertises
   `dpop_signing_alg_values_supported` on both `/.well-known/openid-configuration` AND a
   `/.well-known/oauth-protected-resource` document (research-dpop.md); this port has no
@@ -633,7 +630,7 @@ From Phase 4c (`docs/plans/2026-09-20-python-oauth2-port-phase-4c.md` → "Globa
     divergence 47). Rust binds but never enforces. Tasks 3+4 (commits `6985733`, `bc7bf4f`,
     `cd1ec3f`).
 50. DPoP proofs presented at userinfo MUST carry `ath` = base64url(SHA-256(access token))
-    (RFC 9449 §4.3); token/introspect proofs ignore `ath`. Task 4 (commit `cd1ec3f`).
+    (RFC 9449 §4.3); token endpoint proofs ignore `ath`. Task 4 (commit `cd1ec3f`).
 51. `GET|POST /oauth/userinfo` accepts `Authorization: DPoP <token>` and enforces `cnf.jkt`
     (RFC 9449 §7.1/§7.2): a bound token presented as Bearer, without a proof, with an invalid
     proof, an `ath` mismatch, or a `jkt` mismatch → 401 `WWW-Authenticate: DPoP
@@ -672,9 +669,9 @@ From Phase 4c (`docs/plans/2026-09-20-python-oauth2-port-phase-4c.md` → "Globa
 59. The stored `claims_request` is honored for the id_token minted at code redemption: `acr`,
     `auth_time`, `email`, `preferred_username` under the `id_token` member, only when the granted
     scope already permits the claim (never widening), `essential` unmet → still succeed,
-    `value`/`values` mismatch → omit. `acr`/`auth_time` have no session value at the token endpoint
-    and are therefore always absent there. The `userinfo` member is NOT yet honored and
-    `claims_parameter_supported` stays unadvertised. Task 8 (this task).
+    `value`/`values` mismatch → omit optional claims. `acr` is absent at redemption, but the
+    code preserves the original login `auth_time` regardless of filters (`max_age` requires it).
+    For `userinfo` and `claims_parameter_supported`, see 63.
 60. Refresh enforces RFC 8707 §2.2: a `resource` not in the old token's `aud` → `invalid_target`
     before any revocation; no `resource` → the old `aud` is carried forward instead of widening to
     `[client_id]`; opaque/non-JWT old tokens keep the previous behavior. Task 8 (this task).
@@ -742,9 +739,9 @@ admin-session server-side revocation.
     authorization and PAR endpoints re-based onto that host. Never for browser-facing endpoints.
     Rust advertises none.
 62. `/oauth/userinfo` enforces DPoP nonces (RFC 9449 §9) for a DPoP-bound token whose client has
-    `dpop_nonce_required`: a missing/stale nonce → 401 `WWW-Authenticate: DPoP error="use_dpop_nonce"`
-    with a fresh `DPoP-Nonce`; a forged one → `invalid_token`. (The item previously described as
-    "no nonce enforcement at userinfo".)
+    `dpop_nonce_required`: after proof and key binding checks, a missing, stale, malformed or
+    forged nonce yields 401 `WWW-Authenticate: DPoP error="use_dpop_nonce"` and a replacement
+    `DPoP-Nonce`. A mismatched key yields `invalid_token` without a nonce challenge.
 63. The `userinfo` member of the `claims` request is honored at `/oauth/userinfo`, via the token's
     `token_family` → authorization code (`get_authorization_code_by_token_family`), with the same
     never-widen semantics as divergence 59 (`email`/`preferred_username` only; `value`/`values`

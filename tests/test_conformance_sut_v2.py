@@ -16,19 +16,21 @@ from httpx import ASGITransport, AsyncClient
 
 from oauth2_server import clock
 from oauth2_server.app import build
+from oauth2_server.services.dpop import jwk_thumbprint
 from tests.helpers import (
     PKCE_CHALLENGE,
     PKCE_VERIFIER,
     generate_dpop_key,
     make_dpop_proof,
 )
+from tests.test_userinfo_dpop import ath_for
 
 SECRET = "unit-test-secret-not-for-production-0123456789abcdef"
 ISSUER = "http://localhost:8080"
 TOKEN_URL = f"{ISSUER}/oauth/token"
-INTROSPECT_URL = f"{ISSUER}/oauth/introspect"
 USERINFO_URL = f"{ISSUER}/oauth/userinfo"
-REDIRECT = "https://client.example/callback"
+ORIGIN = "https://client.example"
+REDIRECT = f"{ORIGIN}/callback"
 
 SEED = """
 issuer: http://localhost:8080
@@ -368,7 +370,27 @@ async def test_nonce_mode_does_not_touch_non_dpop_requests(conformance_env):
         assert resp.json()["token_type"].lower() == "bearer"
 
 
+def _assert_nonce_exposed(response):
+    assert response.headers["access-control-allow-origin"] == ORIGIN
+    exposed = response.headers.get("access-control-expose-headers", "")
+    assert "dpop-nonce" in {name.strip().lower() for name in exposed.split(",")}
+    assert response.headers["dpop-nonce"]
+
+
+async def _advance_past_nonce(client):
+    before = await client.post("/conformance/clock", json={"advance_seconds": 0})
+    assert before.status_code == 200
+    after = await client.post("/conformance/clock", json={"advance_seconds": 3600})
+    assert after.status_code == 200
+    assert after.json()["now"] - before.json()["now"] >= 3600
+    assert clock.offset() == 3600
+    return after.json()["now"]
+
+
 async def test_nonce_mode_applies_to_resource_requests(conformance_env):
+    conformance_env.setenv("OAUTH2_ALLOWED_ORIGINS", ORIGIN)
+    # Keep the access token valid while both nonce and proof timestamp expire.
+    conformance_env.setenv("OAUTH2_ACCESS_TOKEN_TTL_SECS", "7200")
     app = build()
     key = generate_dpop_key()
     async with app.router.lifespan_context(app), _http(app) as client:
@@ -380,29 +402,39 @@ async def test_nonce_mode_applies_to_resource_requests(conformance_env):
             data=_exchange_form(code),
             headers={"authorization": BASIC, "dpop": proof},
         )
-        assert issued.status_code == 200, issued.text
+        assert issued.status_code == 200
         token = issued.json()["access_token"]
-        ath = (
-            base64.urlsafe_b64encode(__import__("hashlib").sha256(token.encode()).digest())
-            .rstrip(b"=")
-            .decode()
-        )
+        assert issued.json()["expires_in"] > 3600
+        client.headers["Origin"] = ORIGIN
+        enabled = await client.post("/conformance/dpop-nonce", json={"required": True})
+        assert enabled.status_code == 200
 
-        await client.post("/conformance/dpop-nonce", json={"required": True})
+        async def userinfo(nonce=None, iat=None):
+            resource, _ = make_dpop_proof(
+                USERINFO_URL, "GET", key, nonce, iat=iat, extra_claims={"ath": ath_for(token)}
+            )
+            return await client.get(
+                "/oauth/userinfo", headers={"authorization": f"DPoP {token}", "dpop": resource}
+            )
 
-        resource, _ = make_dpop_proof(USERINFO_URL, "GET", key, extra_claims={"ath": ath})
-        challenged = await client.get(
-            "/oauth/userinfo", headers={"authorization": f"DPoP {token}", "dpop": resource}
-        )
+        challenged = await userinfo()
         assert challenged.status_code == 401
         assert 'error="use_dpop_nonce"' in challenged.headers["www-authenticate"]
-        nonce = challenged.headers["dpop-nonce"]
-
-        again, _ = make_dpop_proof(USERINFO_URL, "GET", key, nonce=nonce, extra_claims={"ath": ath})
-        ok = await client.get(
-            "/oauth/userinfo", headers={"authorization": f"DPoP {token}", "dpop": again}
-        )
-        assert ok.status_code == 200, ok.text
+        ok = await userinfo(challenged.headers["dpop-nonce"])
+        assert ok.status_code == 200
+        old = ok.headers["dpop-nonce"]
+        old_iat = int(clock.time())
+        now = await _advance_past_nonce(client)
+        stale = await userinfo(old, old_iat)
+        assert stale.status_code == 401
+        assert stale.json()["error"] == "use_dpop_nonce"
+        assert 'error="use_dpop_nonce"' in stale.headers["www-authenticate"]
+        replacement = stale.headers["dpop-nonce"]
+        assert replacement != old
+        retried = await userinfo(replacement, now)
+        assert retried.status_code == 200
+        _assert_nonce_exposed(stale)
+        _assert_nonce_exposed(retried)
 
 
 async def test_nonce_mode_resets_on_restart(conformance_env):
@@ -418,21 +450,25 @@ async def test_nonce_mode_resets_on_restart(conformance_env):
 # -- D5 / D6 conformance checks: auth_time, introspection token_type, stale-nonce -
 
 
-async def test_code_redeem_id_token_carries_session_auth_time(conformance_env):
+async def test_code_redeem_id_token_carries_session_auth_time(conformance_env, monkeypatch):
     import jwt
 
     app = build()
     async with app.router.lifespan_context(app), _http(app) as client:
-        before = int(time.time())
-        code = await _code(client)
+        login_time = int(clock.time())
+        with monkeypatch.context() as frozen:
+            frozen.setattr(clock, "time", lambda: login_time)
+            code = await _code(client)
+        advanced = await client.post("/conformance/clock", json={"advance_seconds": 120})
+        assert advanced.status_code == 200
+        assert advanced.json()["now"] - login_time >= 120
         resp = await client.post(
             "/oauth/token", data=_exchange_form(code), headers={"authorization": BASIC}
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 200
         claims = jwt.decode(resp.json()["id_token"], options={"verify_signature": False})
-        # `auth_time` repeats the session auth time on the redemption ID token (D5).
-        assert "auth_time" in claims
-        assert before - 2 <= claims["auth_time"] <= before + 2
+        assert claims["auth_time"] == login_time
+        assert claims["iat"] - claims["auth_time"] >= 120
 
 
 async def test_introspection_reports_dpop_token_type_for_dpop_bound_token(conformance_env):
@@ -446,22 +482,36 @@ async def test_introspection_reports_dpop_token_type_for_dpop_bound_token(confor
             data=_exchange_form(code),
             headers={"authorization": BASIC, "dpop": proof},
         )
-        assert issued.status_code == 200, issued.text
+        assert issued.status_code == 200
         token = issued.json()["access_token"]
-        intro_proof, _ = make_dpop_proof(INTROSPECT_URL, "POST", key)
         disclosed = await client.post(
-            "/oauth/introspect",
-            data={"token": token},
-            headers={"authorization": BASIC, "DPoP": intro_proof},
+            "/oauth/introspect", data={"token": token}, headers={"authorization": BASIC}
         )
-        assert disclosed.json()["token_type"] == "DPoP"
+        assert disclosed.status_code == 200
+        body = disclosed.json()
+        assert body["active"] is True
+        assert body["token_type"] == "DPoP"
+        assert body["cnf"] == {"jkt": jwk_thumbprint(key[1])}
+        assert body["aud"] == "client-a"
+
+        expired = await client.post(
+            "/conformance/clock", json={"advance_seconds": issued.json()["expires_in"] + 1}
+        )
+        assert expired.status_code == 200
+        inactive = await client.post(
+            "/oauth/introspect", data={"token": token}, headers={"authorization": BASIC}
+        )
+        assert inactive.json() == {"active": False}
 
 
 async def test_stale_nonce_with_nonce_mode_on_returns_use_dpop_nonce(conformance_env):
+    conformance_env.setenv("OAUTH2_ALLOWED_ORIGINS", ORIGIN)
     app = build()
     key = generate_dpop_key()
     async with app.router.lifespan_context(app), _http(app) as client:
-        await client.post("/conformance/dpop-nonce", json={"required": True})
+        client.headers["Origin"] = ORIGIN
+        enabled = await client.post("/conformance/dpop-nonce", json={"required": True})
+        assert enabled.status_code == 200
         bootstrap, _ = make_dpop_proof(TOKEN_URL, "POST", key)
         challenge = await _cc(client, bootstrap)
         assert challenge.status_code == 400
@@ -470,9 +520,16 @@ async def test_stale_nonce_with_nonce_mode_on_returns_use_dpop_nonce(conformance
 
         # Advance the clock +3600s so nonce bucket and ±300s iat both go stale;
         # with nonce mode ON the nonce decides: 400 `use_dpop_nonce` + fresh header.
-        await client.post("/conformance/clock", json={"advance_seconds": 3600})
-        stale, _ = make_dpop_proof(TOKEN_URL, "POST", key, nonce=nonce, iat=time.time())
+        stale, _ = make_dpop_proof(TOKEN_URL, "POST", key, nonce=nonce)
+        now = await _advance_past_nonce(client)
         resp = await _cc(client, stale)
         assert resp.status_code == 400
         assert resp.json()["error"] == "use_dpop_nonce"
-        assert "DPoP-Nonce" in resp.headers
+        replacement = resp.headers["dpop-nonce"]
+        assert replacement != nonce
+        retry, _ = make_dpop_proof(TOKEN_URL, "POST", key, nonce=replacement, iat=now)
+        ok = await _cc(client, retry)
+        assert ok.status_code == 200
+        assert ok.json()["token_type"] == "DPoP"
+        _assert_nonce_exposed(resp)
+        _assert_nonce_exposed(ok)

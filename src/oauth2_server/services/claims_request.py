@@ -16,8 +16,8 @@ attacker-reachable on every authorization request:
   session carried on the authorization code (D5), while `acr` has no session
   fact to attest to it.
 * **The only observable effect is omission.** A `value` / `values` constraint
-  the real claim value does not satisfy drops the claim from the id_token;
-  everything else is a no-op over the existing scope-gated behavior.
+  can drop an optional claim, but not the session `auth_time` required by
+  `max_age` (OIDC Core §3.1.2.1).
 * **`essential` is a hint, not a requirement** (OIDC Core §5.5.1): an
   unsatisfiable essential claim is logged at DEBUG and the response still
   succeeds. Failing the whole flow would let any client turn a claim this
