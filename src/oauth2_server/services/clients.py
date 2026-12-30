@@ -550,10 +550,8 @@ class ClientService:
         validate_client_assertion(
             client,
             assertion,
-            # RFC 7523 §3 / Rust parity: the expected `aud` is the TOKEN
-            # endpoint URL at EVERY endpoint that authenticates a client
-            # this way (introspect, revoke, PAR, device authorization
-            # included), not the URL of the endpoint being called.
+            # Every route accepts the issuer and token endpoint. Only
+            # the PAR route passes its own URL as an additional audience.
             self._issuer.rstrip("/") + "/oauth/token",
             jwks=jwks,
             guard=self._jti_guard,

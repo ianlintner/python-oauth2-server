@@ -1,6 +1,6 @@
 """RFC 7523 §3 JWT client authentication — `client_secret_jwt` (HS256) and
-`private_key_jwt` (RS256) client assertions, plus the `(client_id, jti)`
-replay guard that stops a captured assertion being re-presented.
+`private_key_jwt` (RS256, PS256, or ES256) client assertions, plus the
+`(client_id, jti)` replay guard.
 
 Ported from `validate_jwt_client_assertion` / `enforce_jti_replay`
 (`crates/oauth2-actix/src/handlers/oauth.rs`) and `JtiReplayGuard`
@@ -140,10 +140,9 @@ def validate_client_assertion(
 
     `jwks` must be pre-resolved by the caller (`jwks_cache.
     resolve_client_jwks`) for `private_key_jwt`; it is ignored for
-    `client_secret_jwt`. `token_endpoint_url` is the expected `aud` — the
-    TOKEN endpoint URL for *every* endpoint that authenticates a client
-    this way (introspect, revoke, PAR, device authorization included),
-    matching Rust.
+    `client_secret_jwt`. Accept the token endpoint and the configured
+    issuer as audiences. Only PAR supplies its own endpoint as an extra
+    audience (RFC 9126 §2).
     """
     method = client.token_endpoint_auth_method
     if method not in ("client_secret_jwt", "private_key_jwt"):
@@ -158,7 +157,7 @@ def validate_client_assertion(
     if method == "client_secret_jwt":
         if header_alg != "HS256":
             raise OAuthError("invalid_client", f"{method} requires HS256 algorithm")
-    elif header_alg not in ASYMMETRIC_ASSERTION_ALGS:
+    elif not isinstance(header_alg, str) or header_alg not in ASYMMETRIC_ASSERTION_ALGS:
         raise OAuthError(
             "invalid_client", "private_key_jwt requires RS256, PS256 or ES256 algorithm"
         )
@@ -219,8 +218,8 @@ def verification_key_from_jwks(
     """Select the JWKS key the JWT header points at (by `kid`, else the first
     key of the `kty`/`crv` the `alg` requires) and build a PyJWT verification
     key. Rejects unsupported algs and any JWK carrying private material."""
-    if alg not in ASYMMETRIC_ASSERTION_ALGS:
-        raise OAuthError(error, f"Unsupported client_assertion algorithm: {alg}")
+    if not isinstance(alg, str) or alg not in ASYMMETRIC_ASSERTION_ALGS:
+        raise OAuthError(error, f"Unsupported client_assertion algorithm{context}")
     if jwks is None:
         raise OAuthError(error, "Client must register jwks or jwks_uri for private_key_jwt")
     keys = jwks.get("keys") if isinstance(jwks, dict) else None

@@ -17,11 +17,13 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from oauth2_server.errors import OAuthError
+from oauth2_server.models import Client
 from oauth2_server.services.client_assertion import (
     JWT_BEARER_ASSERTION_TYPE,
     JtiGuardFull,
     JtiReplayGuard,
     validate_client_assertion,
+    verification_key_from_jwks,
 )
 from oauth2_server.services.jwks_cache import (
     DEFAULT_TTL_SECS,
@@ -168,6 +170,25 @@ async def test_private_key_jwt_rejects_hs256_alg(client_app):
         resp.json()["error_description"]
         == "private_key_jwt requires RS256, PS256 or ES256 algorithm"
     )
+
+
+@pytest.mark.parametrize("alg", [None, 1, [], {}])
+def test_private_key_jwt_requires_string_alg(monkeypatch, alg):
+    # Exercise the type contract at the header-reader boundary, before key selection.
+    client = Client.model_construct(token_endpoint_auth_method="private_key_jwt")
+    monkeypatch.setattr(jwt, "get_unverified_header", lambda _: {"alg": alg})
+    with pytest.raises(OAuthError) as exc:
+        validate_client_assertion(
+            client, "unused", TOKEN_ENDPOINT, jwks=None, guard=JtiReplayGuard()
+        )
+    assert exc.value.error == "invalid_client"
+
+
+@pytest.mark.parametrize("alg", [None, 1, [], {}])
+def test_shared_selector_requires_string_alg(alg):
+    with pytest.raises(OAuthError) as exc:
+        verification_key_from_jwks(None, None, alg, error="invalid_request_object")
+    assert exc.value.error == "invalid_request_object"
 
 
 async def test_private_key_jwt_private_jwk_rejected(client_app):
@@ -943,6 +964,40 @@ def _generate_ec_keypair(kid="ec-key-1"):
     jwk = jwt.algorithms.ECAlgorithm.to_jwk(key.public_key(), as_dict=True)
     jwk["kid"] = kid
     return pem, {"keys": [jwk]}
+
+
+@pytest.mark.parametrize("alg", ["RS256", "PS256", "ES256"])
+async def test_private_key_jwt_without_kid_uses_matching_family(client_app, alg):
+    rsa_pem, rsa_jwks = generate_rsa_keypair()
+    ec_pem, ec_jwks = _generate_ec_keypair()
+    if alg == "ES256":
+        pem, keys = ec_pem, rsa_jwks["keys"] + ec_jwks["keys"]
+    else:
+        pem, keys = rsa_pem, ec_jwks["keys"] + rsa_jwks["keys"]
+    await reseed_client(
+        client_app, token_endpoint_auth_method="private_key_jwt", jwks=json.dumps({"keys": keys})
+    )
+    assertion = make_client_assertion("client1", pem, alg)
+    assert "kid" not in jwt.get_unverified_header(assertion)
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 200, resp.text
+
+
+async def test_client_secret_jwt_par_audiences_are_endpoint_specific(client_app):
+    await reseed_secret_jwt_client(client_app)
+    issuer = "https://auth.example.com"
+    for aud in (issuer, TOKEN_ENDPOINT, f"{issuer}/oauth/par"):
+        assertion = make_client_assertion("client1", CLIENT_SECRET_JWT_SECRET, "HS256", aud=aud)
+        resp = await client_app.post(
+            "/oauth/par", data=assertion_form(assertion, grant_type=None, response_type="code")
+        )
+        assert resp.status_code == 201, (aud, resp.text)
+    assertion = make_client_assertion(
+        "client1", CLIENT_SECRET_JWT_SECRET, "HS256", aud=f"{issuer}/oauth/par"
+    )
+    resp = await post_token(client_app, assertion_form(assertion))
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error"] == "invalid_client"
 
 
 async def test_private_key_jwt_es256_accepted(client_app):
