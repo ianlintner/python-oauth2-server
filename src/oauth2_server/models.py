@@ -569,4 +569,4 @@ class ClientRegistrationResponse(BaseModel):
     backchannel_logout_session_required: bool = False
     frontchannel_logout_uri: str | None = None
     frontchannel_logout_session_required: bool = False
-    post_logout_redirect_uris: list[str] = []
+    post_logout_redirect_uris: list[str] | None = None

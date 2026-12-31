@@ -1,5 +1,7 @@
 from urllib.parse import urlparse
 
+import base64
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -472,3 +474,258 @@ async def test_registration_not_open_without_token_or_anonymous_opt_in():
         resp = await c.post("/connect/register", json=_BASE)
         assert resp.status_code == 403
         assert resp.json()["error"] == "access_denied"
+
+
+async def _register(client, payload=None, headers=None):
+    resp = await client.post("/connect/register", json=payload or _BASE, headers=headers or {})
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def test_post_omits_post_logout_redirect_uris_when_empty(client):
+    body = await _register(client)
+    assert "post_logout_redirect_uris" not in body
+
+
+async def test_post_echoes_post_logout_redirect_uris_when_populated(client):
+    body = await _register(
+        client, {**_BASE, "post_logout_redirect_uris": ["https://app.example/out"]}
+    )
+    assert body["post_logout_redirect_uris"] == ["https://app.example/out"]
+
+
+async def test_get_requires_bearer_case_a(client):
+    body = await _register(client)
+    url = f"/connect/register/{body['client_id']}"
+    resp = await client.get(url)
+    assert resp.status_code == 401
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["www-authenticate"] == 'Bearer realm="https://auth.example.com"'
+    assert resp.json() == {
+        "error": "invalid_client",
+        "error_description": "Missing registration_access_token",
+    }
+    resp = await client.get(url, headers={"Authorization": "Basic abc"})
+    assert resp.status_code == 401
+    assert "error=" not in resp.headers["www-authenticate"]
+
+
+async def test_get_rejects_invalid_token_case_b(client):
+    body = await _register(client)
+    resp = await client.get(f"/connect/register/{body['client_id']}", headers=_auth("bogus"))
+    assert resp.status_code == 401
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["www-authenticate"] == (
+        'Bearer realm="https://auth.example.com", error="invalid_token"'
+    )
+    assert resp.json() == {
+        "error": "invalid_token",
+        "error_description": "Invalid registration_access_token",
+    }
+
+
+async def test_get_rejects_cross_client_token(client):
+    first = await _register(client)
+    second = await _register(client)
+    resp = await client.get(
+        f"/connect/register/{second['client_id']}",
+        headers=_auth(first["registration_access_token"]),
+    )
+    assert resp.status_code == 401
+    assert 'error="invalid_token"' in resp.headers["www-authenticate"]
+
+
+async def test_get_returns_stored_metadata_without_secret_verifier(client):
+    body = await _register(
+        client,
+        {
+            **_BASE,
+            "client_name": "Read Me",
+            "post_logout_redirect_uris": ["https://app.example/out"],
+        },
+    )
+    resp = await client.get(
+        f"/connect/register/{body['client_id']}",
+        headers=_auth(body["registration_access_token"]),
+    )
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "no-store"
+    data = resp.json()
+    assert data["client_id"] == body["client_id"]
+    assert data["client_name"] == "Read Me"
+    assert data["post_logout_redirect_uris"] == ["https://app.example/out"]
+    assert data["registration_access_token"] == body["registration_access_token"]
+    assert data["registration_client_uri"] == body["registration_client_uri"]
+    assert data["client_id_issued_at"] == body["client_id_issued_at"]
+    assert "client_secret" not in data
+    assert data["client_secret_expires_at"] == 0
+
+
+async def test_management_allowed_when_anonymous_registration_disabled():
+    async with build_client_app({"dynamic_registration_initial_access_token": "iat-secret"}) as c:
+        registered = await c.post(
+            "/connect/register", json=_BASE, headers={"Authorization": "Bearer iat-secret"}
+        )
+        assert registered.status_code == 201, registered.text
+        body = registered.json()
+        resp = await c.get(
+            f"/connect/register/{body['client_id']}",
+            headers=_auth(body["registration_access_token"]),
+        )
+        assert resp.status_code == 200
+
+
+async def test_put_clears_post_logout_redirect_uris_and_same_token_still_works(client):
+    body = await _register(
+        client, {**_BASE, "post_logout_redirect_uris": ["https://app.example/out"]}
+    )
+    url = f"/connect/register/{body['client_id']}"
+    headers = _auth(body["registration_access_token"])
+    resp = await client.put(url, json=_BASE, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert "post_logout_redirect_uris" not in resp.json()
+    follow_up = await client.get(url, headers=headers)
+    assert follow_up.status_code == 200
+    assert "post_logout_redirect_uris" not in follow_up.json()
+
+
+async def test_put_rejects_client_id_mismatch(client):
+    body = await _register(client)
+    resp = await client.put(
+        f"/connect/register/{body['client_id']}",
+        json={**_BASE, "client_id": "someone-else"},
+        headers=_auth(body["registration_access_token"]),
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "invalid_client_metadata"
+
+
+async def test_put_ignores_attacker_supplied_client_secret_and_original_works():
+    async with build_client_app({"dynamic_registration_initial_access_token": "iat"}) as c:
+        body = await _register(
+            c,
+            {**_BASE, "grant_types": ["client_credentials"], "scope": "read"},
+            headers={"Authorization": "Bearer iat"},
+        )
+        url = f"/connect/register/{body['client_id']}"
+        resp = await c.put(
+            url,
+            json={
+                **_BASE,
+                "grant_types": ["client_credentials"],
+                "scope": "read",
+                "client_secret": "attacker-secret",
+                "client_name": "Updated",
+            },
+            headers=_auth(body["registration_access_token"]),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["client_name"] == "Updated"
+        assert "client_secret" not in resp.json()
+
+        token_resp = await c.post(
+            "/oauth/token",
+            data={
+                "grant_type": "client_credentials",
+                "scope": "read",
+                "client_id": body["client_id"],
+                "client_secret": body["client_secret"],
+            },
+        )
+        assert token_resp.status_code == 200, token_resp.text
+        bad = await c.post(
+            "/oauth/token",
+            data={
+                "grant_type": "client_credentials",
+                "scope": "read",
+                "client_id": body["client_id"],
+                "client_secret": "attacker-secret",
+            },
+        )
+        assert bad.status_code == 401
+
+
+async def test_put_transition_from_none_generates_secret_once(client):
+    body = await _register(
+        client,
+        {**_BASE, "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"]},
+    )
+    resp = await client.put(
+        f"/connect/register/{body['client_id']}",
+        json={**_BASE, "grant_types": ["client_credentials"], "scope": "read"},
+        headers=_auth(body["registration_access_token"]),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["client_secret"]
+    token_resp = await client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "client_credentials",
+            "scope": "read",
+            "client_id": body["client_id"],
+            "client_secret": resp.json()["client_secret"],
+        },
+    )
+    assert token_resp.status_code == 200, token_resp.text
+
+
+async def test_delete_revokes_client_and_tokens():
+    async with build_client_app({"dynamic_registration_initial_access_token": "iat"}) as client:
+        body = await _register(
+            client,
+            {**_BASE, "grant_types": ["client_credentials"], "scope": "read"},
+            headers={"Authorization": "Bearer iat"},
+        )
+        url = f"/connect/register/{body['client_id']}"
+        headers = _auth(body["registration_access_token"])
+        token_resp = await client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "client_credentials",
+                "scope": "read",
+                "client_id": body["client_id"],
+                "client_secret": body["client_secret"],
+            },
+        )
+        assert token_resp.status_code == 200, token_resp.text
+        access_token = token_resp.json()["access_token"]
+
+        resp = await client.delete(url, headers=headers)
+        assert resp.status_code == 204
+        assert resp.headers["cache-control"] == "no-store"
+
+        follow_up = await client.get(url, headers=headers)
+        assert follow_up.status_code == 401
+        assert 'error="invalid_token"' in follow_up.headers["www-authenticate"]
+
+        introspect = await client.post(
+            "/oauth/introspect",
+            data={"token": access_token},
+            headers={"Authorization": "Basic " + base64.b64encode(b"client1:s3cret").decode()},
+        )
+        assert introspect.json()["active"] is False
+
+        bad = await client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "client_credentials",
+                "scope": "read",
+                "client_id": body["client_id"],
+                "client_secret": body["client_secret"],
+            },
+        )
+        assert bad.status_code == 401
+
+
+async def test_management_returns_403_when_registration_disabled():
+    async with build_client_app({"dynamic_registration_enabled": False}) as c:
+        resp = await c.get("/connect/register/whatever")
+        assert resp.status_code == 403
+        resp = await c.put("/connect/register/whatever", json=_BASE)
+        assert resp.status_code == 403
+        resp = await c.delete("/connect/register/whatever")
+        assert resp.status_code == 403
