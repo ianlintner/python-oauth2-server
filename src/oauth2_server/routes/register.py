@@ -94,13 +94,14 @@ def _validate_registration_metadata(
         return "post_logout_redirect_uris must be a list of absolute http(s) URLs without fragment"
     if reg.token_endpoint_auth_method not in VALID_AUTH_METHODS:
         return f"token_endpoint_auth_method must be one of {sorted(VALID_AUTH_METHODS)}"
+    # Auth-method names compared here are protocol identifiers, not secrets.
     if reg.token_endpoint_auth_method in (
         "private_key_jwt",
         "self_signed_tls_client_auth",
     ) and not (reg.jwks or reg.jwks_uri):
         return (
             "private_key_jwt requires jwks or jwks_uri"
-            if reg.token_endpoint_auth_method == "private_key_jwt"
+            if reg.token_endpoint_auth_method == "private_key_jwt"  # nosec B105 - auth method identifier, not a password
             else SELF_SIGNED_REQUIRES_JWKS_ERROR
         )
     if reg.jwks is not None and reg.jwks_uri:
@@ -112,7 +113,7 @@ def _validate_registration_metadata(
         return dn_error
     if reg.jwks_uri and not is_valid_jwks_uri(reg.jwks_uri):
         return JWKS_URI_ERROR
-    if reg.token_endpoint_auth_method == "none" and "client_credentials" in reg.grant_types:
+    if reg.token_endpoint_auth_method == "none" and "client_credentials" in reg.grant_types:  # nosec B105 - auth method identifier, not a password
         return (
             "public clients (token_endpoint_auth_method=none) cannot use the "
             "client_credentials grant"
@@ -287,7 +288,7 @@ async def register_client(request: Request) -> JSONResponse:
 
     storage = request.app.state.storage
 
-    is_public = reg.token_endpoint_auth_method == "none"
+    is_public = reg.token_endpoint_auth_method == "none"  # nosec B105 - auth method identifier, not a password
     now = clock.now()
     client_id = secrets.token_urlsafe(16)
     client_secret = "" if is_public else secrets.token_urlsafe(32)
@@ -405,7 +406,7 @@ async def update_client_registration(request: Request, client_id: str) -> JSONRe
         return _registration_error(metadata_error)
 
     storage = request.app.state.storage
-    is_public = reg.token_endpoint_auth_method == "none"
+    is_public = reg.token_endpoint_auth_method == "none"  # nosec B105 - auth method identifier, not a password
     echo_secret: str | None = None
     # Transitioning from public to a secret-based method with no stored
     # secret: generate a fresh one, persist it, and echo it once.
