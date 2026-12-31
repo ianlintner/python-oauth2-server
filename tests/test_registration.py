@@ -110,7 +110,7 @@ async def test_registered_client_can_get_token():
 async def test_missing_redirect_uris_rejected(client):
     resp = await client.post("/connect/register", json={"redirect_uris": []})
     assert resp.status_code == 400
-    assert resp.json()["error"] == "invalid_client_metadata"
+    assert resp.json()["error"] == "invalid_redirect_uri"
 
 
 async def test_invalid_auth_method_rejected(client):
@@ -137,7 +137,43 @@ async def test_fragment_redirect_uri_rejected(client):
         json={"redirect_uris": ["https://app.example/cb#frag"]},
     )
     assert resp.status_code == 400
-    assert resp.json()["error"] == "invalid_client_metadata"
+    assert resp.json()["error"] == "invalid_redirect_uri"
+
+
+async def test_registration_uri_normalizes_trailing_slash_issuer():
+    async with build_client_app({"issuer": "https://auth.example.com/"}) as c:
+        body = await _register(c)
+        assert (
+            body["registration_client_uri"]
+            == f"https://auth.example.com/connect/register/{body['client_id']}"
+        )
+
+        url = f"/connect/register/{body['client_id']}"
+        resp = await c.get(url, headers=_auth(body["registration_access_token"]))
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["registration_client_uri"] == body["registration_client_uri"]
+        # The HTTP challenge realm echoes the configured issuer verbatim.
+        bogus = await c.get(url, headers=_auth("bogus"))
+        assert (
+            bogus.headers["www-authenticate"]
+            == 'Bearer realm="https://auth.example.com/", error="invalid_token"'
+        )
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "not-a-url",
+        "https://[::1/bc",  # urlparse raises ValueError on unmatched IPv6 bracket
+    ],
+)
+async def test_registration_invalid_redirect_uri_returns_invalid_redirect_uri(client, uri):
+    before = len(await client.storage.list_all_clients())
+    resp = await client.post("/connect/register", json={"redirect_uris": [uri]})
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_redirect_uri"
+    assert resp.headers["cache-control"] == "no-store"
+    assert len(await client.storage.list_all_clients()) == before
 
 
 async def test_invalid_scheme_backchannel_logout_uri_rejected(client):

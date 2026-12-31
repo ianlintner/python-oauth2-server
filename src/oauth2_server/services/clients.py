@@ -149,7 +149,12 @@ def is_valid_redirect_uri(uri: str) -> bool:
     redirect URIs identically, the same reason `VALID_AUTH_METHODS` and
     `is_valid_jwks_uri` live in this module rather than in a route.
     """
-    parsed = urlparse(uri)
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        # e.g. an unmatched IPv6 bracket (`https://[::1/bc`) — urlparse raises
+        # lazily when reading `.netloc`; treat any malformed URL as invalid.
+        return False
     # RFC 6749 §3.1.2 forbids fragments in redirect URIs
     has_fragment = bool(parsed.fragment) or uri.endswith("#")
     if parsed.scheme not in ("http", "https") or not parsed.netloc or has_fragment:

@@ -200,6 +200,18 @@ class SqlStorage:
             return value.isoformat()
         return value
 
+    def _dump_updated_at(self, value: datetime):
+        # Comparison target for a CAS `updated_at = :expected`. SQLite stores
+        # `model_dump(mode="json")` output, which renders UTC as a trailing
+        # "Z" (pydantic's JSON serializer), not `isoformat()`'s "+00:00".
+        if self._engine.dialect.name == "sqlite":
+            return (
+                value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                if value.tzinfo
+                else value.isoformat()
+            )
+        return value
+
     @staticmethod
     def _order(sort_dir: str) -> str:
         return "ASC" if sort_dir == "asc" else "DESC"
@@ -270,6 +282,77 @@ class SqlStorage:
                 text("UPDATE clients SET enabled = :e WHERE client_id = :cid"),
                 {"e": enabled, "cid": client_id},
             )
+
+    async def replace_client_state(
+        self,
+        client: Client,
+        *,
+        expected_updated_at: datetime,
+        new_secret: tuple[str, str] | None = None,
+    ) -> bool:
+        """Atomic CAS replace of a client's mutable registration metadata.
+
+        One UPDATE guarded by `updated_at = expected_updated_at AND enabled`,
+        so a concurrent disable or credential rotation keeps its write: the
+        UPDATE matches zero rows and returns False. When `new_secret`
+        (verifier, sealed HMAC key) is given, the secret is written in the
+        same statement behind a `client_secret = ''` guard, so two racing
+        PUTs issue it at most once — only the winner sees True.
+        """
+        set_cols = [
+            c for c in _CLIENT_UPDATE_COLS if c not in ("client_secret", "client_secret_key")
+        ]
+        set_clause = ", ".join(f"{c} = :{c}" for c in set_cols)
+        params = self._dump_client(client)
+        params.update(
+            {
+                "cid": client.client_id,
+                "t": True,
+                "expected": self._dump_updated_at(expected_updated_at),
+                "snap_secret": client.client_secret or "",
+                "snap_key": client.client_secret_key or "",
+            }
+        )
+        where = (
+            "client_id = :cid AND enabled = :t AND updated_at = :expected "
+            "AND client_secret = :snap_secret AND client_secret_key = :snap_key"
+        )
+        if new_secret is not None:
+            verifier, sealed_key = new_secret
+            set_clause += ", client_secret = :new_secret, client_secret_key = :new_key"
+            params["new_secret"] = verifier
+            params["new_key"] = sealed_key
+            where += " AND client_secret = ''"
+        async with self._engine.begin() as conn:
+            result = await conn.execute(
+                text(f"UPDATE clients SET {set_clause} WHERE {where}"), params
+            )
+            return result.rowcount == 1
+
+    async def delete_client_cascade(self, client_id: str) -> bool:
+        """Delete the client row and every row that references it, in one
+        transaction (FK-safe on PostgreSQL: tokens/codes/device auths must go
+        before the parent row, and consent grants are removed too)."""
+        async with self._engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM tokens WHERE client_id = :cid"), {"cid": client_id}
+            )
+            await conn.execute(
+                text("DELETE FROM authorization_codes WHERE client_id = :cid"),
+                {"cid": client_id},
+            )
+            await conn.execute(
+                text("DELETE FROM device_authorizations WHERE client_id = :cid"),
+                {"cid": client_id},
+            )
+            await conn.execute(
+                text("DELETE FROM grants WHERE client_id = :cid"), {"cid": client_id}
+            )
+            result = await conn.execute(
+                text("DELETE FROM clients WHERE client_id = :cid AND enabled = :t"),
+                {"cid": client_id, "t": True},
+            )
+            return result.rowcount == 1
 
     async def set_client_secret(
         self, client_id: str, client_secret: str, client_secret_key: str = ""

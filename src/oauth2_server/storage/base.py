@@ -10,6 +10,7 @@ verifier the caller already built, because hashing needs an off-thread Argon2.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol
 
 from oauth2_server.models import (
@@ -62,6 +63,23 @@ class Storage(Protocol):
 
     async def list_all_clients(self) -> list[Client]: ...
     async def list_clients_page(self, q: ListQuery) -> tuple[list[Client], int]: ...
+
+    async def replace_client_state(
+        self,
+        client: Client,
+        *,
+        expected_updated_at: datetime,
+        new_secret: tuple[str, str] | None = None,
+    ) -> bool:
+        """Atomic conditional replace for RFC 7592 PUT (see SqlStorage)."""
+        ...
+
+    async def delete_client_cascade(self, client_id: str) -> bool:
+        """Atomically revoke/delete every row owned by `client_id` (token,
+        authorization-code, device-authorization and consent-grant rows)
+        together with the client row. Returns False if no enabled client
+        row existed (already deleted)."""
+        ...
 
     # Users
     async def save_user(self, user: User) -> None: ...

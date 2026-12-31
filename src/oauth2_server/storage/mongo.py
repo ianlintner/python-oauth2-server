@@ -37,6 +37,7 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from typing import Any
 from urllib.parse import urlsplit
 
 import motor.motor_asyncio
@@ -146,6 +147,21 @@ def _from_doc(model_cls: type, doc: dict | None):
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _iso(value: datetime) -> str:
+    return value.isoformat()
+
+
+def _iso_candidates(value: datetime) -> list[str]:
+    """Both ISO renderings written to `updated_at` documents: `model_dump(mode="json")`
+    writes a trailing `Z` for UTC, while `_now_iso()` writes `+00:00`."""
+    plain = value.isoformat()
+    if value.tzinfo is not None:
+        z = value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        if z != plain:
+            return [plain, z]
+    return [plain]
 
 
 def _sort_key(col: str):
@@ -315,6 +331,47 @@ class MongoStorage:
 
     async def delete_client(self, client_id: str) -> None:
         await self.clients.delete_one({"client_id": client_id})
+
+    async def replace_client_state(
+        self,
+        client: Client,
+        *,
+        expected_updated_at: datetime,
+        new_secret: tuple[str, str] | None = None,
+    ) -> bool:
+        """Atomic CAS replace: only matches when `updated_at` equals the
+        snapshot the caller read and the client is still enabled. With
+        `new_secret` (verifier, sealed HMAC key) the match also requires an
+        empty stored `client_secret`, so racing PUTs issue it once."""
+        doc = self._client_doc(client)
+        if new_secret is not None:
+            verifier, sealed_key = new_secret
+            doc["client_secret"] = verifier
+            doc["client_secret_key"] = sealed_key
+        filt: dict[str, Any] = {
+            "client_id": client.client_id,
+            "enabled": True,
+            "updated_at": {"$in": _iso_candidates(expected_updated_at)},
+            "client_secret": client.client_secret or "",
+            "client_secret_key": client.client_secret_key or "",
+        }
+        if new_secret is not None:
+            filt["$or"] = [{"client_secret": ""}, {"client_secret": None}]
+        result = await self.clients.replace_one(filt, doc, upsert=False)
+        return result.modified_count == 1
+
+    async def delete_client_cascade(self, client_id: str) -> bool:
+        """Atomically delete every row owned by `client_id` and the client
+        row itself (consent grants included — Mongo has no FK cascade)."""
+        for coll in (
+            self.tokens,
+            self.authorization_codes,
+            self.device_authorizations,
+            self.grants,
+        ):
+            await coll.delete_many({"client_id": client_id})
+        result = await self.clients.delete_one({"client_id": client_id})
+        return result.deleted_count == 1
 
     async def set_client_enabled(self, client_id: str, enabled: bool) -> None:
         await self.clients.update_one(

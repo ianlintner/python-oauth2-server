@@ -34,9 +34,9 @@ router = APIRouter()
 _SECRET_AUTH_METHODS = frozenset({"client_secret_basic", "client_secret_post", "client_secret_jwt"})
 
 
-def _registration_error(description: str) -> JSONResponse:
+def _registration_error(description: str, code: str = "invalid_client_metadata") -> JSONResponse:
     return JSONResponse(
-        {"error": "invalid_client_metadata", "error_description": description},
+        {"error": code, "error_description": description},
         status_code=400,
         headers={"Cache-Control": "no-store"},
     )
@@ -75,26 +75,38 @@ def _policy_error(reg: ClientRegistration, config, *, trusted: bool) -> str | No
 
 def _validate_registration_metadata(
     reg: ClientRegistration, config, *, trusted: bool
-) -> str | None:
-    """All RFC 7591 §2 metadata rules shared by POST and PUT. Returns the
-    error description or None."""
+) -> tuple[str, str] | None:
+    """All RFC 7591 §2 metadata rules shared by POST and PUT. Returns
+    `(error_description, error_code)` or None."""
     error = _policy_error(reg, config, trusted=trusted)
     if error is not None:
-        return error
+        return error, "invalid_client_metadata"
+    # RFC 7591 §3.2.2: a missing/invalid redirect URI is reported as
+    # `invalid_redirect_uri`; every other metadata error uses
+    # `invalid_client_metadata`.
     if not reg.redirect_uris or not all(_is_valid_redirect_uri(u) for u in reg.redirect_uris):
-        return "redirect_uris must be a non-empty list of absolute URLs"
+        return "redirect_uris must be a non-empty list of absolute URLs", "invalid_redirect_uri"
     if reg.backchannel_logout_uri and not is_valid_backchannel_logout_uri(
         reg.backchannel_logout_uri
     ):
-        return BACKCHANNEL_LOGOUT_URI_ERROR
+        return BACKCHANNEL_LOGOUT_URI_ERROR, "invalid_client_metadata"
     if reg.frontchannel_logout_uri and not _is_valid_redirect_uri(reg.frontchannel_logout_uri):
-        return "frontchannel_logout_uri must be an absolute http(s) URL without fragment"
+        return (
+            "frontchannel_logout_uri must be an absolute http(s) URL without fragment",
+            "invalid_client_metadata",
+        )
     if reg.post_logout_redirect_uris and not all(
         _is_valid_redirect_uri(u) for u in reg.post_logout_redirect_uris
     ):
-        return "post_logout_redirect_uris must be a list of absolute http(s) URLs without fragment"
+        return (
+            "post_logout_redirect_uris must be a list of absolute http(s) URLs without fragment",
+            "invalid_client_metadata",
+        )
     if reg.token_endpoint_auth_method not in VALID_AUTH_METHODS:
-        return f"token_endpoint_auth_method must be one of {sorted(VALID_AUTH_METHODS)}"
+        return (
+            f"token_endpoint_auth_method must be one of {sorted(VALID_AUTH_METHODS)}",
+            "invalid_client_metadata",
+        )
     # Auth-method names compared here are protocol identifiers, not secrets.
     if reg.token_endpoint_auth_method in (
         "private_key_jwt",
@@ -103,21 +115,23 @@ def _validate_registration_metadata(
         return (
             "private_key_jwt requires jwks or jwks_uri"
             if reg.token_endpoint_auth_method == "private_key_jwt"  # nosec B105 - auth method identifier, not a password
-            else SELF_SIGNED_REQUIRES_JWKS_ERROR
+            else SELF_SIGNED_REQUIRES_JWKS_ERROR,
+            "invalid_client_metadata",
         )
     if reg.jwks is not None and reg.jwks_uri:
-        return "jwks and jwks_uri are mutually exclusive"
+        return "jwks and jwks_uri are mutually exclusive", "invalid_client_metadata"
     dn_error = validate_subject_dn(
         reg.token_endpoint_auth_method, reg.tls_client_certificate_subject_dn
     )
     if dn_error is not None:
-        return dn_error
+        return dn_error, "invalid_client_metadata"
     if reg.jwks_uri and not is_valid_jwks_uri(reg.jwks_uri):
-        return JWKS_URI_ERROR
+        return JWKS_URI_ERROR, "invalid_client_metadata"
     if reg.token_endpoint_auth_method == "none" and "client_credentials" in reg.grant_types:  # nosec B105 - auth method identifier, not a password
         return (
             "public clients (token_endpoint_auth_method=none) cannot use the "
-            "client_credentials grant"
+            "client_credentials grant",
+            "invalid_client_metadata",
         )
     return None
 
@@ -138,7 +152,7 @@ def _build_registration_response(
         client_id_issued_at=client_id_issued_at,
         client_secret_expires_at=client_secret_expires_at,
         registration_access_token=registration_access_token,
-        registration_client_uri=f"{config.issuer}/connect/register/{client_id}",
+        registration_client_uri=f"{config.issuer.rstrip('/')}/connect/register/{client_id}",
         post_logout_redirect_uris=reg.post_logout_redirect_uris or None,
         redirect_uris=reg.redirect_uris,
         grant_types=reg.grant_types,
@@ -174,7 +188,7 @@ def _response_from_client(
         token_endpoint_auth_method=client.token_endpoint_auth_method,
         client_name=client.name,
         scope=client.scope,
-        contacts=json.loads(client.contacts) if client.contacts else [],
+        contacts=_parse_client_contacts(client.contacts),
         jwks=jwks,
         jwks_uri=client.jwks_uri or None,
         tls_client_certificate_subject_dn=client.tls_client_certificate_subject_dn or None,
@@ -193,6 +207,17 @@ def _response_from_client(
         registration_access_token=registration_access_token,
         reg=reg,
     )
+
+
+def _parse_client_contacts(raw: str) -> list[str]:
+    """Stored `contacts` is JSON-encoded text; a malformed row must not 500."""
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return []
+    return parsed if isinstance(parsed, list) else []
 
 
 def _registration_disabled_response() -> JSONResponse:
@@ -287,7 +312,8 @@ async def register_client(request: Request) -> JSONResponse:
 
     metadata_error = _validate_registration_metadata(reg, config, trusted=trusted)
     if metadata_error is not None:
-        return _registration_error(metadata_error)
+        description, code = metadata_error
+        return _registration_error(description, code)
 
     storage = request.app.state.storage
 
@@ -404,45 +430,78 @@ async def update_client_registration(request: Request, client_id: str) -> JSONRe
     except ValidationError:
         return _registration_error("invalid registration request")
 
-    trusted = bool(config.dynamic_registration_initial_access_token)
-    metadata_error = _validate_registration_metadata(reg, config, trusted=trusted)
+    # POST and PUT share the exact same grant policy: a registration access
+    # token authorises managing an existing registration, it is NOT an
+    # operator-issued initial access token and must never let an anonymous
+    # registrant self-grant operator-gated grants (client_credentials,
+    # token-exchange, jwt-bearer). A PUT may only keep operator-gated grants
+    # the registration already holds (they were granted by a trusted POST);
+    # adding a new operator-gated grant is rejected.
+    stored_grants = set(client.grant_type_list())
+    privileged_new = [
+        g
+        for g in reg.grant_types
+        if g not in SELF_REGISTRABLE_GRANT_TYPES and g not in stored_grants
+    ]
+    if privileged_new:
+        return _registration_error(
+            f"grant_type {privileged_new[0]!r} requires an initial access token"
+        )
+    metadata_error = _validate_registration_metadata(reg, config, trusted=True)
     if metadata_error is not None:
-        return _registration_error(metadata_error)
+        description, code = metadata_error
+        return _registration_error(description, code)
 
     storage = request.app.state.storage
     is_public = reg.token_endpoint_auth_method == "none"  # nosec B105 - auth method identifier, not a password
     echo_secret: str | None = None
-    # RFC 7592 §2.2: a public -> secret-based method with no stored secret
-    # generates a fresh one, persists it, and echoes it exactly once.
-    if reg.token_endpoint_auth_method in _SECRET_AUTH_METHODS and not client.client_secret:
-        new_secret = secrets.token_urlsafe(32)
-        verifier_value, sealed_key = await protect_client_secret(
-            new_secret, client_id, config.jwt_secret
+    won = False
+    for _ in range(2):
+        snapshot_updated_at = client.updated_at
+        snapshot_secret = client.client_secret
+        echo_secret = None
+        new_secret_pair: tuple[str, str] | None = None
+        if reg.token_endpoint_auth_method in _SECRET_AUTH_METHODS and not snapshot_secret:
+            new_secret = secrets.token_urlsafe(32)
+            verifier_value, sealed_key = await protect_client_secret(
+                new_secret, client_id, config.jwt_secret
+            )
+            new_secret_pair = (verifier_value, sealed_key)
+            echo_secret = new_secret
+        # Full replacement: omitted optionals clear to [] / "".
+        client.name = reg.client_name
+        client.redirect_uris = json.dumps(reg.redirect_uris)
+        client.grant_types = json.dumps(reg.grant_types)
+        client.response_types = json.dumps(reg.response_types)
+        client.scope = reg.scope
+        client.token_endpoint_auth_method = reg.token_endpoint_auth_method
+        client.contacts = json.dumps(reg.contacts)
+        client.backchannel_logout_uri = reg.backchannel_logout_uri or ""
+        client.backchannel_logout_session_required = reg.backchannel_logout_session_required
+        client.frontchannel_logout_uri = reg.frontchannel_logout_uri or ""
+        client.frontchannel_logout_session_required = reg.frontchannel_logout_session_required
+        client.post_logout_redirect_uris = json.dumps(reg.post_logout_redirect_uris)
+        client.jwks = json.dumps(reg.jwks) if reg.jwks else ""
+        client.jwks_uri = reg.jwks_uri or ""
+        client.tls_client_certificate_subject_dn = reg.tls_client_certificate_subject_dn or ""
+        client.updated_at = clock.now()
+        # Atomic conditional write: applies only while the row is unchanged
+        # since we read it (updated_at + secret columns + enabled). A
+        # concurrent disable/rotation wins and we must NOT return a success
+        # response carrying a secret the client cannot use.
+        won = await storage.replace_client_state(
+            client, expected_updated_at=snapshot_updated_at, new_secret=new_secret_pair
         )
-        await storage.set_client_secret(client_id, verifier_value, sealed_key)
-        client.client_secret = verifier_value
-        client.client_secret_key = sealed_key
-        echo_secret = new_secret
-
-    # Full replacement: omitted optionals clear to [] / "".
-    client.name = reg.client_name
-    client.redirect_uris = json.dumps(reg.redirect_uris)
-    client.grant_types = json.dumps(reg.grant_types)
-    client.response_types = json.dumps(reg.response_types)
-    client.scope = reg.scope
-    client.token_endpoint_auth_method = reg.token_endpoint_auth_method
-    client.contacts = json.dumps(reg.contacts)
-    client.backchannel_logout_uri = reg.backchannel_logout_uri or ""
-    client.backchannel_logout_session_required = reg.backchannel_logout_session_required
-    client.frontchannel_logout_uri = reg.frontchannel_logout_uri or ""
-    client.frontchannel_logout_session_required = reg.frontchannel_logout_session_required
-    client.post_logout_redirect_uris = json.dumps(reg.post_logout_redirect_uris)
-    client.jwks = json.dumps(reg.jwks) if reg.jwks else ""
-    client.jwks_uri = reg.jwks_uri or ""
-    client.tls_client_certificate_subject_dn = reg.tls_client_certificate_subject_dn or ""
-    # stored client_secret / client_secret_key / registration_access_token digest untouched
-    client.updated_at = clock.now()
-    await storage.update_client(client)
+        if won:
+            break
+        fresh = await storage.get_client(client_id)
+        if fresh is None or not fresh.enabled:
+            return _registration_error("registration is no longer active", code="invalid_token")
+        client = fresh
+    if not won:
+        return _registration_error(
+            "registration changed concurrently; retry", code="invalid_client_metadata"
+        )
 
     response_body = _build_registration_response(
         config=config,
@@ -470,6 +529,7 @@ async def delete_client_registration(request: Request, client_id: str) -> JSONRe
     if error is not None:
         return error
     storage = request.app.state.storage
-    await storage.revoke_tokens_by_client_id(client_id)
-    await storage.delete_client(client_id)
+    # Single transaction: revoke/remove tokens + auth codes + device auths +
+    # consent grants scoped to this client, then delete the client row.
+    await storage.delete_client_cascade(client_id)
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
