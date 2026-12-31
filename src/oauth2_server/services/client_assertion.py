@@ -1,6 +1,6 @@
 """RFC 7523 §3 JWT client authentication — `client_secret_jwt` (HS256) and
-`private_key_jwt` (RS256) client assertions, plus the `(client_id, jti)`
-replay guard that stops a captured assertion being re-presented.
+`private_key_jwt` (RS256, PS256, or ES256) client assertions, plus the
+`(client_id, jti)` replay guard.
 
 Ported from `validate_jwt_client_assertion` / `enforce_jti_replay`
 (`crates/oauth2-actix/src/handlers/oauth.rs`) and `JtiReplayGuard`
@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Sequence
 
 import jwt
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from jwt.algorithms import RSAAlgorithm
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from oauth2_server.errors import OAuthError
 from oauth2_server.models import Client
@@ -48,11 +51,10 @@ IAT_SKEW_SECS = 60
 # exhaust memory (jti_replay.rs `DEFAULT_MAX_ENTRIES`).
 DEFAULT_MAX_ENTRIES = 100_000
 
-# Signature algorithm each registered auth method is pinned to. The
-# assertion header's `alg` must match EXACTLY — `algorithms=` below is
-# always a one-element list, never a permissive set, so a client cannot
-# downgrade `private_key_jwt` to an HMAC signed with the client secret.
-_ALG_FOR_METHOD = {"client_secret_jwt": "HS256", "private_key_jwt": "RS256"}
+# Asymmetric algorithms accepted for `private_key_jwt`. The assertion
+# header's `alg` must be one of these exactly; `client_secret_jwt` is
+# pinned separately to HS256 below (zero downgrade between the two).
+ASYMMETRIC_ASSERTION_ALGS = frozenset({"RS256", "PS256", "ES256"})
 
 _REQUIRED_CLAIMS = ["exp", "sub", "iss", "aud"]
 
@@ -130,20 +132,20 @@ def validate_client_assertion(
     *,
     jwks: dict | None,
     guard: JtiReplayGuard,
+    issuer: str | None = None,
+    extra_audiences: Sequence[str] = (),
 ) -> None:
     """Validate an RFC 7523 §3 client assertion for `client`, raising
     `OAuthError("invalid_client", ...)` on any failure.
 
     `jwks` must be pre-resolved by the caller (`jwks_cache.
     resolve_client_jwks`) for `private_key_jwt`; it is ignored for
-    `client_secret_jwt`. `token_endpoint_url` is the expected `aud` — the
-    TOKEN endpoint URL for *every* endpoint that authenticates a client
-    this way (introspect, revoke, PAR, device authorization included),
-    matching Rust.
+    `client_secret_jwt`. Accept the token endpoint and the configured
+    issuer as audiences. Only PAR supplies its own endpoint as an extra
+    audience (RFC 9126 §2).
     """
     method = client.token_endpoint_auth_method
-    expected_alg = _ALG_FOR_METHOD.get(method)
-    if expected_alg is None:
+    if method not in ("client_secret_jwt", "private_key_jwt"):
         raise OAuthError("invalid_client", "Client is not configured for JWT authentication")
 
     try:
@@ -151,27 +153,37 @@ def validate_client_assertion(
     except jwt.PyJWTError as exc:
         raise OAuthError("invalid_client", "Malformed client_assertion JWT") from exc
 
-    if header.get("alg") != expected_alg:
-        raise OAuthError("invalid_client", f"{method} requires {expected_alg} algorithm")
+    header_alg = header.get("alg")
+    if method == "client_secret_jwt":
+        if header_alg != "HS256":
+            raise OAuthError("invalid_client", f"{method} requires HS256 algorithm")
+    elif not isinstance(header_alg, str) or header_alg not in ASYMMETRIC_ASSERTION_ALGS:
+        raise OAuthError(
+            "invalid_client", "private_key_jwt requires RS256, PS256 or ES256 algorithm"
+        )
 
     if method == "client_secret_jwt":
-        # The unsealed HMAC key (see credential_storage); empty means it is
-        # unavailable (pre-cutover row, wrong server key) — never verify
-        # under an empty key, which would accept a forgeable signature.
         key: object = client.hmac_secret()
         if not key:
             raise OAuthError("invalid_client", "Client is not configured for JWT authentication")
     else:
-        key = rsa_key_from_jwks(jwks, header.get("kid"))
+        key = verification_key_from_jwks(jwks, header.get("kid"), header_alg)
 
+    audiences = [
+        a
+        for a in (
+            token_endpoint_url,
+            issuer.rstrip("/") if issuer else "",
+            *extra_audiences,
+        )
+        if a
+    ]
     try:
         claims = jwt.decode(
             assertion,
             key,
-            algorithms=[expected_alg],
-            audience=token_endpoint_url,
-            # `iat` is checked (with `IAT_SKEW_SECS` tolerance) in
-            # `_enforce_max_lifetime`, not by PyJWT's zero-leeway check.
+            algorithms=[header_alg],
+            audience=audiences,
             options={"require": _REQUIRED_CLAIMS, "verify_iat": False},
         )
     except jwt.PyJWTError as exc:
@@ -189,51 +201,120 @@ def validate_client_assertion(
 def rsa_key_from_jwks(
     jwks: dict | None, kid: str | None, *, error: str = "invalid_client", context: str = ""
 ):
-    """Select the JWKS key the JWT header points at (by `kid`, else the
-    first RSA key) and build a PyJWT verification key from it.
+    return verification_key_from_jwks(jwks, kid, "RS256", error=error, context=context)
 
-    `jwks` is whatever `resolve_client_jwks` parsed out of the client's
-    inline `jwks` column, so it is arbitrary client-controlled JSON — a
-    bare array or string parses fine and would otherwise reach `.get()` as
-    an unhandled `AttributeError` (500). Everything that is not an object
-    with a `keys` array is rejected as `invalid_client` here instead, which
-    is also what Rust's `Value::get("keys")` does for a non-object.
 
-    `error`/`context` exist for the second caller, `services/jar.py`: Rust
-    raises the key-selection failures as `invalid_request` with a `" for
-    JAR"` suffix on the two selection messages when the JWT being verified
-    is an RFC 9101 request object rather than an RFC 7523 assertion.
+_PRIVATE_JWK_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth"})
+
+# RFC 7518 §3.3 / §3.5: RSA modulus floor for RS256/PS256 verification keys.
+_MIN_RSA_BITS = 2048
+
+
+def _jwk_use_allows_alg(k: dict, alg: str) -> bool:
+    """Apply RFC 7517 §4.2/§4.3 key-use metadata and the JWK `alg` pin.
+
+    A key that declares a different `alg`, a `use` other than `sig`, or a
+    `key_ops` list that omits `verify` must not be selected for `alg`.
+    Absent fields are unconstrained (RFC 7517 makes them optional).
     """
+    pinned = k.get("alg")
+    if pinned is not None and pinned != alg:
+        return False
+    use = k.get("use")
+    if use is not None and use != "sig":
+        return False
+    key_ops = k.get("key_ops")
+    if key_ops is not None and (not isinstance(key_ops, list) or "verify" not in key_ops):
+        return False
+    return True
+
+
+def _jwk_family_matches(k: dict, alg: str) -> bool:
+    if alg in ("RS256", "PS256"):
+        return k.get("kty") == "RSA"
+    return k.get("kty") == "EC" and k.get("crv") == "P-256"
+
+
+def _rsa_modulus_bits(jwk: dict) -> int | None:
+    """Bit length of the JWK's `n` modulus, or None when it is absent/invalid."""
+    n_b64 = jwk.get("n")
+    if not isinstance(n_b64, str) or not n_b64:
+        return None
+    try:
+        raw = jwt.utils.base64url_decode(n_b64.encode("ascii"))
+    except Exception:
+        return None
+    return int.from_bytes(raw, "big").bit_length() if raw else 0
+
+
+def verification_key_from_jwks(
+    jwks: dict | None,
+    kid: str | None,
+    alg: str,
+    *,
+    error: str = "invalid_client",
+    context: str = "",
+):
+    """Select the JWKS key the JWT header points at and build a PyJWT
+    verification key.
+
+    Selection is policy-bound: a JWK is only eligible when its family/curve
+    matches `alg`, its `alg`/`use`/`key_ops` metadata permits verifying with
+    `alg`, and for RSA its modulus is at least `_MIN_RSA_BITS`. A matching
+    `kid` that fails the policy is rejected (never skipped to another key);
+    without `kid` the first eligible key wins. Any JWK carrying private
+    material is rejected outright.
+    """
+    if not isinstance(alg, str) or alg not in ASYMMETRIC_ASSERTION_ALGS:
+        raise OAuthError(error, f"Unsupported client_assertion algorithm{context}")
     if jwks is None:
         raise OAuthError(error, "Client must register jwks or jwks_uri for private_key_jwt")
     keys = jwks.get("keys") if isinstance(jwks, dict) else None
     if not isinstance(keys, list):
         raise OAuthError(error, "Client JWKS missing 'keys' array")
 
+    def _eligible(k: object) -> bool:
+        if not isinstance(k, dict) or _PRIVATE_JWK_FIELDS.intersection(k):
+            return False
+        if not _jwk_family_matches(k, alg):
+            return False
+        if not _jwk_use_allows_alg(k, alg):
+            return False
+        if alg in ("RS256", "PS256"):
+            bits = _rsa_modulus_bits(k)
+            return bits is not None and bits >= _MIN_RSA_BITS
+        return True
+
+    def _private_error() -> OAuthError:
+        return OAuthError(
+            error,
+            "Client JWKS key is not an RSA public key"
+            if alg in ("RS256", "PS256")
+            else "Client JWKS key is not an EC P-256 public key",
+        )
+
     if kid is not None:
         match = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid), None)
         if match is None:
             raise OAuthError(error, f"No matching kid in client JWKS{context}")
+        if _PRIVATE_JWK_FIELDS.intersection(match):
+            raise _private_error()
+        if not _eligible(match):
+            raise OAuthError(error, f"Client JWKS key is not suitable for {alg}{context}")
     else:
-        match = next((k for k in keys if isinstance(k, dict) and k.get("kty") == "RSA"), None)
+        match = next((k for k in keys if _eligible(k)), None)
         if match is None:
-            raise OAuthError(error, f"No RSA key found in client JWKS{context}")
-
+            label = "RSA" if alg in ("RS256", "PS256") else "EC"
+            raise OAuthError(error, f"No {label} key found in client JWKS{context}")
     try:
-        key = RSAAlgorithm.from_jwk(match)
+        key = (RSAAlgorithm if alg in ("RS256", "PS256") else ECAlgorithm).from_jwk(match)
     except Exception as exc:
-        raise OAuthError(error, "Failed to construct RSA key from client JWKS") from exc
-
-    # `from_jwk` hands back an `RSAPrivateKey` whenever the registered JWK
-    # carries private material (`d`/`p`/`q`) — a plausible client
-    # misconfiguration, since registration only checks that `jwks` is a JSON
-    # object. A private key has no `.verify`, so `jwt.decode` below would
-    # raise `AttributeError` — NOT a `jwt.PyJWTError`, so it would escape
-    # the handler as a 500 instead of the contracted `invalid_client` body.
-    # Rejected here rather than by broadening that `except`, which would
-    # mangle the `"{method} validation failed: {reason}"` message contract.
-    if not isinstance(key, RSAPublicKey):
-        raise OAuthError(error, "Client JWKS key is not an RSA public key")
+        raise OAuthError(error, f"Failed to construct {alg} key from client JWKS") from exc
+    if alg in ("RS256", "PS256"):
+        if not isinstance(key, RSAPublicKey):
+            raise OAuthError(error, "Client JWKS key is not an RSA public key")
+    elif not isinstance(key, EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise OAuthError(error, "Client JWKS key is not an EC P-256 public key")
     return key
 
 

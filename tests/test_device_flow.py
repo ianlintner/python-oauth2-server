@@ -21,6 +21,22 @@ async def start_device_flow(client_app, *, client_id="client1", client_secret="s
     )
 
 
+async def test_device_duplicate_param_rejected(client_app):
+    import base64
+
+    basic = base64.b64encode(b"client1:s3cret").decode()
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        content="scope=read&scope=write",
+        headers={
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "invalid_request"
+
+
 async def poll_device_token(
     client_app, device_code: str, *, client_id="client1", client_secret="s3cret", headers=None
 ):
@@ -518,3 +534,31 @@ async def test_device_verify_page_shows_client_scope_and_account(client_app):
     assert "<dt>Account</dt>" in text
     assert "user_rfc" in text
     assert 'name="csrf_token"' in text
+
+
+async def test_device_body_media_type_and_encoding(client_app):
+    import base64
+
+    auth = f"Basic {base64.b64encode(b'client1:s3cret').decode()}"
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        files={"scope": (None, "read")},
+        headers={"Authorization": auth},
+    )
+    assert resp.status_code == 200, resp.text
+    stored = await client_app.storage.get_device_authorization_by_device_code(
+        resp.json()["device_code"]
+    )
+    assert stored.scope == "read"
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        content='{"scope": "read"}',
+        headers={"Authorization": auth, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text
+    resp = await client_app.post(
+        "/oauth/device_authorization",
+        content="scope=read&client_id=%ff",
+        headers={"Authorization": auth, "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 400 and resp.json()["error"] == "invalid_request", resp.text

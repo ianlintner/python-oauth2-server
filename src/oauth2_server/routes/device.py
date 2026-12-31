@@ -26,6 +26,7 @@ from oauth2_server import clock
 from oauth2_server.csrf import FORM_FIELD, csrf_request_ok, session_csrf_token
 from oauth2_server.errors import OAuthError, oauth_error
 from oauth2_server.models import DeviceAuthorization
+from oauth2_server.routes.par import form_request_pairs
 from oauth2_server.routes.token import client_auth_failure_response
 from oauth2_server.services.clients import ClientService
 from oauth2_server.services.csrf import require_same_origin
@@ -57,7 +58,18 @@ def _normalize_user_code(raw: str) -> str:
 
 @router.post("/device_authorization")
 async def device_authorization(request: Request) -> JSONResponse:
-    form = dict(await request.form())
+    pairs, error_description = await form_request_pairs(
+        request, "Invalid device authorization request body encoding"
+    )
+    if pairs is None:
+        return oauth_error("invalid_request", error_description or "")
+    form: dict[str, str] = {}
+    for key, value in pairs:
+        if key in form:
+            return oauth_error(
+                "invalid_request", "Duplicate parameter in device authorization request"
+            )
+        form[key] = value
     storage = request.app.state.storage
     config = request.app.state.config
 

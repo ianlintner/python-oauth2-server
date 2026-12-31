@@ -8,6 +8,7 @@ import ipaddress
 import logging
 import secrets
 import socket
+from collections.abc import Sequence
 from urllib.parse import unquote_plus, urlparse
 
 import anyio.to_thread
@@ -356,12 +357,18 @@ class ClientService:
         event_bus: EventBus | None = None,
         *,
         issuer: str | None = None,
+        mtls_base: str | None = None,
         jwks_cache: JwksCache | None = None,
         jti_guard: JtiReplayGuard | None = None,
     ):
         self._storage = storage
         self._event_bus = event_bus
         self._issuer = issuer
+        # RFC 8705 §5: the advertised mTLS endpoint base (`mtls_endpoint_aliases`)
+        # when discovery publishes it (trusted proxy + configured base URL). A
+        # JWT assertion may name the advertised token endpoint URL as its
+        # audience when the client authenticates over that alias.
+        self._mtls_base = mtls_base
         self._jwks_cache = jwks_cache
         self._jti_guard = jti_guard
         # Set per `authenticate()` call from the proxy's mTLS headers and
@@ -385,6 +392,11 @@ class ClientService:
             state.storage,
             state.event_bus,
             issuer=state.config.issuer,
+            mtls_base=(
+                state.config.mtls_endpoint_base_url.rstrip("/")
+                if state.config.trust_proxy_headers and state.config.mtls_endpoint_base_url
+                else None
+            ),
             jwks_cache=state.jwks_cache,
             jti_guard=state.jti_guard,
         )
@@ -408,6 +420,7 @@ class ClientService:
         authorization_header: str | None,
         *,
         mtls: tuple[str | None, str | None] | None = None,
+        extra_audiences: Sequence[str] = (),
     ) -> Client:
         """Authenticate the client behind a request.
 
@@ -488,7 +501,7 @@ class ClientService:
             return client
 
         if client.token_endpoint_auth_method in _JWT_AUTH_METHODS:
-            await self._authenticate_jwt(client, request_form)
+            await self._authenticate_jwt(client, request_form, extra_audiences=extra_audiences)
             return client
 
         # RFC 8705 §2: certificate-bound methods. Reached before the secret
@@ -520,7 +533,9 @@ class ClientService:
         self._emit_client_validated(client.client_id, success=True)
         return client
 
-    async def _authenticate_jwt(self, client: Client, request_form: dict) -> None:
+    async def _authenticate_jwt(
+        self, client: Client, request_form: dict, *, extra_audiences: Sequence[str] = ()
+    ) -> None:
         """RFC 7523 §3 client authentication for a client registered with
         `client_secret_jwt` or `private_key_jwt`.
 
@@ -543,16 +558,22 @@ class ClientService:
             raise OAuthError("invalid_client", "Missing client_assertion")
 
         jwks = await resolve_client_jwks(client, self._jwks_cache)
+        issuer_base = self._issuer.rstrip("/")
+        audiences = list(extra_audiences)
+        if self._mtls_base is not None:
+            # RFC 8705 §5: discovery advertises the mTLS token endpoint alias,
+            # so a JWT assertion may name it as its audience too.
+            audiences.append(f"{self._mtls_base}/oauth/token")
         validate_client_assertion(
             client,
             assertion,
-            # RFC 7523 §3 / Rust parity: the expected `aud` is the TOKEN
-            # endpoint URL at EVERY endpoint that authenticates a client
-            # this way (introspect, revoke, PAR, device authorization
-            # included), not the URL of the endpoint being called.
-            self._issuer.rstrip("/") + "/oauth/token",
+            # Every route accepts the issuer and token endpoint. Only
+            # the PAR route passes its own URL as an additional audience.
+            issuer_base + "/oauth/token",
             jwks=jwks,
             guard=self._jti_guard,
+            issuer=issuer_base,
+            extra_audiences=tuple(audiences),
         )
 
     async def _authenticate_self_signed_tls(self, client: Client, thumbprint: str | None) -> None:
