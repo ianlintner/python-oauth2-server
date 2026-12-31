@@ -560,6 +560,7 @@ class ClientRegistrationResponse(BaseModel):
     token_endpoint_auth_method: str
     client_name: str = ""
     scope: str = ""
+    contacts: list[str] | None = None
     # RFC 7591 §3.2.1: echoed back only when the client registered them
     # (`model_dump(exclude_none=True)` drops them otherwise).
     jwks: dict | None = None

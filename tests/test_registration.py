@@ -545,6 +545,7 @@ async def test_get_returns_stored_metadata_without_secret_verifier(client):
         {
             **_BASE,
             "client_name": "Read Me",
+            "contacts": ["alice@example.com"],
             "post_logout_redirect_uris": ["https://app.example/out"],
         },
     )
@@ -557,6 +558,7 @@ async def test_get_returns_stored_metadata_without_secret_verifier(client):
     data = resp.json()
     assert data["client_id"] == body["client_id"]
     assert data["client_name"] == "Read Me"
+    assert data["contacts"] == ["alice@example.com"]
     assert data["post_logout_redirect_uris"] == ["https://app.example/out"]
     assert data["registration_access_token"] == body["registration_access_token"]
     assert data["registration_client_uri"] == body["registration_client_uri"]
@@ -654,23 +656,49 @@ async def test_put_transition_from_none_generates_secret_once(client):
         client,
         {**_BASE, "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"]},
     )
-    resp = await client.put(
-        f"/connect/register/{body['client_id']}",
-        json={**_BASE, "grant_types": ["client_credentials"], "scope": "read"},
-        headers=_auth(body["registration_access_token"]),
-    )
+    url = f"/connect/register/{body['client_id']}"
+    headers = _auth(body["registration_access_token"])
+    metadata = {**_BASE, "grant_types": ["authorization_code"], "scope": "read"}
+    resp = await client.put(url, json=metadata, headers=headers)
     assert resp.status_code == 200, resp.text
-    assert resp.json()["client_secret"]
+    secret = resp.json()["client_secret"]
+    assert secret
+    second = await client.put(url, json=metadata, headers=headers)
+    assert second.status_code == 200, second.text
+    assert "client_secret" not in second.json()
+    basic = base64.b64encode(f"{body['client_id']}:{secret}".encode()).decode()
     token_resp = await client.post(
         "/oauth/token",
         data={
-            "grant_type": "client_credentials",
-            "scope": "read",
-            "client_id": body["client_id"],
-            "client_secret": resp.json()["client_secret"],
+            "grant_type": "authorization_code",
+            "code": "bogus-code",
+            "redirect_uri": "https://a.example/cb",
         },
+        headers={"Authorization": f"Basic {basic}"},
     )
-    assert token_resp.status_code == 200, token_resp.text
+    assert token_resp.status_code == 400, token_resp.text
+    assert token_resp.json()["error"] == "invalid_grant"
+
+
+async def test_put_anonymous_policy_matches_post_and_non_secret_method_gets_no_secret(client):
+    body = await _register(
+        client,
+        {**_BASE, "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"]},
+    )
+    url = f"/connect/register/{body['client_id']}"
+    headers = _auth(body["registration_access_token"])
+    denied = await client.put(
+        url, json={**_BASE, "grant_types": ["client_credentials"], "scope": "read"}, headers=headers
+    )
+    assert denied.status_code == 400
+    assert denied.json()["error"] == "invalid_client_metadata"
+    resp = await client.put(
+        url,
+        json={**_BASE, "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": []}},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert "client_secret" not in resp.json()
 
 
 async def test_delete_revokes_client_and_tokens():

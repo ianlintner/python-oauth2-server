@@ -31,6 +31,7 @@ from oauth2_server.services.events_bus import emit_event
 from oauth2_server import clock
 
 router = APIRouter()
+_SECRET_AUTH_METHODS = frozenset({"client_secret_basic", "client_secret_post", "client_secret_jwt"})
 
 
 def _registration_error(description: str) -> JSONResponse:
@@ -145,6 +146,7 @@ def _build_registration_response(
         token_endpoint_auth_method=reg.token_endpoint_auth_method,
         client_name=reg.client_name,
         scope=reg.scope,
+        contacts=reg.contacts or None,
         jwks=reg.jwks,
         jwks_uri=reg.jwks_uri or None,
         tls_client_certificate_subject_dn=reg.tls_client_certificate_subject_dn or None,
@@ -172,6 +174,7 @@ def _response_from_client(
         token_endpoint_auth_method=client.token_endpoint_auth_method,
         client_name=client.name,
         scope=client.scope,
+        contacts=json.loads(client.contacts) if client.contacts else [],
         jwks=jwks,
         jwks_uri=client.jwks_uri or None,
         tls_client_certificate_subject_dn=client.tls_client_certificate_subject_dn or None,
@@ -401,16 +404,17 @@ async def update_client_registration(request: Request, client_id: str) -> JSONRe
     except ValidationError:
         return _registration_error("invalid registration request")
 
-    metadata_error = _validate_registration_metadata(reg, config, trusted=True)
+    trusted = bool(config.dynamic_registration_initial_access_token)
+    metadata_error = _validate_registration_metadata(reg, config, trusted=trusted)
     if metadata_error is not None:
         return _registration_error(metadata_error)
 
     storage = request.app.state.storage
     is_public = reg.token_endpoint_auth_method == "none"  # nosec B105 - auth method identifier, not a password
     echo_secret: str | None = None
-    # Transitioning from public to a secret-based method with no stored
-    # secret: generate a fresh one, persist it, and echo it once.
-    if not is_public and not client.client_secret:
+    # RFC 7592 §2.2: a public -> secret-based method with no stored secret
+    # generates a fresh one, persists it, and echoes it exactly once.
+    if reg.token_endpoint_auth_method in _SECRET_AUTH_METHODS and not client.client_secret:
         new_secret = secrets.token_urlsafe(32)
         verifier_value, sealed_key = await protect_client_secret(
             new_secret, client_id, config.jwt_secret
