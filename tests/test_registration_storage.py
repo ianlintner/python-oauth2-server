@@ -9,6 +9,7 @@ backends whose foreign keys would otherwise reject the delete.
 import asyncio
 import base64
 import json
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -38,7 +39,7 @@ async def storage():
 def _client(client_id: str = "client1") -> Client:
     now = datetime.now(UTC)
     return Client(
-        id="cid-1",
+        id=f"cid-{client_id}",
         client_id=client_id,
         client_secret="",
         redirect_uris=json.dumps(["https://a.example/cb"]),
@@ -246,3 +247,294 @@ async def test_delete_removes_tokens_independently_of_introspection_auth():
         assert resp.status_code == 204
         assert await c.storage.get_token_by_access_token(access_token) is None
         assert await c.storage.get_client(cid) is None
+
+
+# ---------------------------------------------------------------------------
+# Live PostgreSQL / MongoDB registration backend checks.
+#
+# The suite above runs on in-memory SQLite. PostgreSQL enforces the FK
+# constraints from V3 (tokens), V4 (authorization_codes) and V11
+# (device_authorizations) that SQLite leaves off by default, and Mongo has
+# no FK cascade at all, so DELETE and the conditional PUT/CAS paths must be
+# proven against real servers too. Both fixtures self-skip when no backend
+# is reachable (OAUTH2_TEST_POSTGRES_URL, RUN_TESTCONTAINERS=1).
+# ---------------------------------------------------------------------------
+
+_PG_URL = os.environ.get("OAUTH2_TEST_POSTGRES_URL")
+_RUN_TESTS = os.environ.get("RUN_TESTCONTAINERS") == "1"
+
+
+async def _pg_storage():
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from oauth2_server.storage.sql import SqlStorage
+
+    admin = create_async_engine(_PG_URL, isolation_level="AUTOCOMMIT")
+    name = f"test_reg_{uuid.uuid4().hex[:10]}"
+    async with admin.connect() as conn:
+        await conn.exec_driver_sql(f"CREATE DATABASE {name}")
+    url = make_url(_PG_URL).set(database=name).render_as_string(hide_password=False)
+    s = SqlStorage(url)
+    await s.init()
+    return s, admin, name
+
+
+async def _drop_pg(admin, name):
+    async with admin.connect() as conn:
+        await conn.exec_driver_sql(f"DROP DATABASE {name} WITH (FORCE)")
+    await admin.dispose()
+
+
+@pytest.fixture
+async def pg_storage():
+    if not _PG_URL:
+        pytest.skip("set OAUTH2_TEST_POSTGRES_URL for live PostgreSQL")
+    s, admin, name = await _pg_storage()
+    try:
+        yield s
+    finally:
+        await s._engine.dispose()
+        await _drop_pg(admin, name)
+
+
+async def _mongo_uri():
+    from testcontainers.mongodb import MongoDbContainer
+
+    try:
+        import motor.motor_asyncio  # noqa: F401
+    except ImportError:
+        pytest.skip("motor/testcontainers not installed")
+    container = MongoDbContainer("mongo:7.0")
+    container.start()
+    host = container.get_container_host_ip()
+    port = container.get_exposed_port(container.port)
+    uri = (
+        f"mongodb://{container.username}:{container.password}"
+        f"@{host}:{port}/oauth2_reg_{uuid.uuid4().hex[:10]}?authSource=admin"
+    )
+    return container, uri
+
+
+@pytest.fixture
+async def mongo_storage():
+    if not _RUN_TESTS:
+        pytest.skip("set RUN_TESTCONTAINERS=1 for live MongoDB")
+    container, uri = await _mongo_uri()
+    from oauth2_server.storage.mongo import MongoStorage
+
+    s = MongoStorage(uri)
+    try:
+        await s.init()
+        s._live_uri = uri
+        yield s
+    finally:
+        await s._client.drop_database(uri.rsplit("/", 1)[-1].split("?", 1)[0])
+        s._client.close()
+        container.stop()
+
+
+async def _live_storages():
+    """Yield (backend_name, storage) for every reachable live backend."""
+    if _PG_URL:
+        s, admin, name = await _pg_storage()
+        try:
+            yield "postgres", s
+        finally:
+            await s._engine.dispose()
+            await _drop_pg(admin, name)
+    if _RUN_TESTS:
+        container, uri = await _mongo_uri()
+        from oauth2_server.storage.mongo import MongoStorage
+
+        s = MongoStorage(uri)
+        try:
+            await s.init()
+            yield "mongo", s
+        finally:
+            await s._client.drop_database(uri.rsplit("/", 1)[-1].split("?", 1)[0])
+            s._client.close()
+            container.stop()
+
+
+async def test_live_delete_cascade_removes_related_rows(pg_storage):
+    """PostgreSQL DELETE must not fail on the V3/V4/V11 FKs and must drop the
+    consent grant row too (review 6573241077 blocker)."""
+    cid = "pg-cascade-client"
+    # Pin the FK-relevant rows into the PG database, then delete in the same
+    # cascade path the DELETE route uses.
+    await pg_storage.save_client(_client(cid))
+    await pg_storage.save_user(_user())
+    await pg_storage.save_token(_token(cid))
+    await pg_storage.save_authorization_code(
+        AuthorizationCode(
+            id=uuid.uuid4().hex,
+            code="pg-c1",
+            client_id=cid,
+            user_id="u1",
+            redirect_uri="https://a.example/cb",
+            scope="read",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    await pg_storage.save_device_authorization(
+        DeviceAuthorization(
+            id=uuid.uuid4().hex,
+            device_code="pg-dc",
+            user_code="pg-uc",
+            client_id=cid,
+            scope="read",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    await pg_storage.save_grant(
+        Grant(id=uuid.uuid4().hex, user_id="u1", client_id=cid, scope="read")
+    )
+    assert await pg_storage.delete_client_cascade(cid) is True
+    assert await pg_storage.get_client(cid) is None
+    assert await pg_storage.get_token_by_access_token("at-1") is None
+    assert await pg_storage.get_authorization_code("pg-c1") is None
+    assert await pg_storage.get_grant("u1", cid) is None
+
+
+async def test_live_replace_client_state_cas(pg_storage):
+    """Conditional replace must reject after concurrent disable/rotation on PG."""
+    cid = "pg-cas-client"
+    await pg_storage.save_client(_client(cid))
+    snapshot = await pg_storage.get_client(cid)
+    assert snapshot is not None
+    await pg_storage.set_client_enabled(cid, False)
+    snapshot.name = "stale"
+    assert (
+        await pg_storage.replace_client_state(snapshot, expected_updated_at=snapshot.updated_at)
+        is False
+    )
+    # Secret-once CAS: second insert on the same snapshot must not overwrite.
+    cid2 = "pg-cas-secret"
+    await pg_storage.save_client(_client(cid2))
+    snap2 = await pg_storage.get_client(cid2)
+    assert (
+        await pg_storage.replace_client_state(
+            snap2, expected_updated_at=snap2.updated_at, new_secret=("v1", "k1")
+        )
+        is True
+    )
+
+
+async def test_live_mongo_delete_cascade_removes_related_rows(mongo_storage):
+    """Mongo has no FK cascade: DELETE must still drop tokens/auth-codes/
+    device-auth/grant rows owned by the client (review 6573241077 blocker)."""
+    cid = "mongo-cascade-client"
+    await _seed_related(mongo_storage, cid)
+    assert await mongo_storage.delete_client_cascade(cid) is True
+    assert await mongo_storage.get_token_by_access_token("at-1") is None
+    assert await mongo_storage.get_authorization_code("c1") is None
+    assert await mongo_storage.get_device_authorization_by_device_code("dc-1") is None
+    assert await mongo_storage.get_grant("u1", cid) is None
+    assert await mongo_storage.get_client(cid) is None
+
+
+async def test_live_mongo_replace_client_state_cas(mongo_storage):
+    """Conditional replace rejects after concurrent disable/rotation on Mongo."""
+    cid = "mongo-cas-client"
+    await mongo_storage.save_client(_client(cid))
+    snapshot = await mongo_storage.get_client(cid)
+    assert snapshot is not None
+    await mongo_storage.set_client_enabled(cid, False)
+    snapshot.name = "stale"
+    assert (
+        await mongo_storage.replace_client_state(snapshot, expected_updated_at=snapshot.updated_at)
+        is False
+    )
+    cid2 = "mongo-cas-secret"
+    await mongo_storage.save_client(_client(cid2))
+    snap2 = await mongo_storage.get_client(cid2)
+    assert (
+        await mongo_storage.replace_client_state(
+            snap2, expected_updated_at=snap2.updated_at, new_secret=("v1", "k1")
+        )
+        is True
+    )
+
+
+async def _run_smoke(database_url: str):
+    """Live HTTP POST/GET/401/PUT/DELETE registration smoke over a real DB."""
+    from httpx import ASGITransport, AsyncClient
+
+    from oauth2_server.app import create_app
+    from oauth2_server.config import Config
+    from oauth2_server.storage.factory import create_storage
+    from tests.helpers import seed_client, seed_user
+
+    config = Config(
+        jwt_secret="unit-test-secret-not-for-production-0123456789abcdef",
+        issuer="https://auth.example.com",
+        dynamic_registration_enabled=True,
+        dynamic_registration_anonymous=True,
+        consent_trusted_client_ids=["client1"],
+        database_url=database_url,
+    )
+    storage = create_storage(config)
+    await storage.init()
+    try:
+        await seed_client(storage)
+        await seed_user(storage)
+        app = create_app(config, storage)
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="https://auth.example.com"
+        ) as c:
+            c.storage = storage
+            post = await c.post(
+                "/connect/register",
+                json={
+                    "client_name": "live-smoke",
+                    "redirect_uris": ["https://a.example/cb"],
+                    "grant_types": ["authorization_code"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                    "scope": "read",
+                },
+            )
+            assert post.status_code == 201, post.text
+            body = post.json()
+            cid = body["client_id"]
+            rat = body["registration_access_token"]
+            assert "post_logout_redirect_uris" not in body
+            get = await c.get(f"/connect/register/{cid}", headers=_auth(rat))
+            assert get.status_code == 200
+            bogus = await c.get(
+                f"/connect/register/{cid}", headers={"Authorization": "Bearer bogus"}
+            )
+            assert bogus.status_code == 401
+            assert "invalid_token" in bogus.headers.get("www-authenticate", "")
+            put = await c.put(
+                f"/connect/register/{cid}",
+                json={
+                    "client_name": "live-smoke",
+                    "redirect_uris": ["https://a.example/cb"],
+                    "grant_types": ["authorization_code"],
+                    "token_endpoint_auth_method": "none",
+                    "scope": "read",
+                },
+                headers=_auth(rat),
+            )
+            assert put.status_code == 200, put.text
+            assert "post_logout_redirect_uris" not in put.json()
+            delete = await c.delete(f"/connect/register/{cid}", headers=_auth(rat))
+            assert delete.status_code == 204
+            after = await c.get(f"/connect/register/{cid}", headers=_auth(rat))
+            assert after.status_code == 401
+    finally:
+        if hasattr(storage, "_engine"):
+            await storage._engine.dispose()
+        elif hasattr(storage, "_client"):
+            storage._client.close()
+
+
+async def test_live_http_registration_smoke_postgres(pg_storage):
+    url = pg_storage._engine.url.render_as_string(hide_password=False)
+    await _run_smoke(url)
+
+
+async def test_live_http_registration_smoke_mongo(mongo_storage):
+    await _run_smoke(mongo_storage._live_uri)

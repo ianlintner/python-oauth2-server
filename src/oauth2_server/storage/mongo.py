@@ -371,8 +371,14 @@ class MongoStorage:
         return result.modified_count == 1
 
     async def delete_client_cascade(self, client_id: str) -> bool:
-        """Atomically delete every row owned by `client_id` and the client
-        row itself (consent grants included — Mongo has no FK cascade)."""
+        """Delete every row owned by `client_id` and the client row itself
+        (consent grants included — Mongo has no FK cascade).
+
+        Sequential, not a cross-collection transaction (standalone mongod
+        rejects multi-document transactions and mongod 7 standalone doesn't
+        support them anyway): each child collection is swept first and the
+        client row is removed last, so a crash mid-way leaves orphaned rows
+        but never a client row pointing at live credentials. Safe to retry."""
         for coll in (
             self.tokens,
             self.authorization_codes,
