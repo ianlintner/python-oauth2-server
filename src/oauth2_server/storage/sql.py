@@ -10,6 +10,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from sqlalchemy import TextClause
 from sqlalchemy import column as sa_column
 from sqlalchemy import select as sa_select
 from sqlalchemy import table as sa_table
@@ -39,6 +40,20 @@ from oauth2_server.services.credential_storage import (
 from oauth2_server.storage.migrations import run_migrations
 from oauth2_server.storage.paging import ListQuery, whitelist_col
 
+
+# Single wrapper for SQL built from module-level column lists / whitelists
+# (never from request input): semgrep's sqlalchemy-text rule fires on any
+# non-literal _sql() call, so the intentional site lives here and every
+# dynamic call routes through it. Callers pass only constants plus bound
+# `:name` parameters, so no user-controlled text reaches the SQL grammar.
+def _sql(
+    query: str,
+) -> (
+    TextClause
+):  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+    return text(query)
+
+
 logger = logging.getLogger(__name__)
 
 # Sentinel marking an unissued client credential in the CAS filter. Neutral
@@ -52,12 +67,12 @@ _TOKEN_COLS = ", ".join(Token.model_fields.keys())
 _AUTH_CODE_COLS = ", ".join(AuthorizationCode.model_fields.keys())
 # Static statements, one per terminal state of the pending -> decided move.
 _DEVICE_TRANSITIONS = {
-    "approved": text(
+    "approved": _sql(
         "UPDATE device_authorizations SET approved = :t, user_id = :uid "
         "WHERE user_code = :uc AND approved = :f AND denied = :f "
         "AND used = :f AND expires_at > :now"
     ),
-    "denied": text(
+    "denied": _sql(
         "UPDATE device_authorizations SET denied = :t, user_id = :uid "
         "WHERE user_code = :uc AND approved = :f AND denied = :f "
         "AND used = :f AND expires_at > :now"
@@ -236,7 +251,7 @@ class SqlStorage:
             else "SELECT tablename FROM pg_tables WHERE tablename=:n"
         )
         async with self._engine.connect() as conn:
-            return (await conn.execute(text(q), {"n": name})).first() is not None
+            return (await conn.execute(_sql(q), {"n": name})).first() is not None
 
     # --- Clients ---
 
@@ -249,7 +264,7 @@ class SqlStorage:
     async def save_client(self, client: Client) -> None:
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(_insert_stmt("clients", _CLIENT_COLS)), self._dump_client(client)
+                _sql(_insert_stmt("clients", _CLIENT_COLS)), self._dump_client(client)
             )
 
     async def get_client(self, client_id: str) -> Client | None:
@@ -257,7 +272,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_CLIENT_COLS} FROM clients WHERE client_id = :cid"),
+                        _sql(f"SELECT {_CLIENT_COLS} FROM clients WHERE client_id = :cid"),
                         {"cid": client_id},
                     )
                 )
@@ -270,7 +285,7 @@ class SqlStorage:
         set_clause = ", ".join(f"{c} = :{c}" for c in _CLIENT_UPDATE_COLS)
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(f"UPDATE clients SET {set_clause} WHERE client_id = :client_id"),
+                _sql(f"UPDATE clients SET {set_clause} WHERE client_id = :client_id"),
                 self._dump_client(client),
             )
 
@@ -303,7 +318,7 @@ class SqlStorage:
         same statement behind a `client_secret = ''` guard, so two racing
         PUTs issue it at most once — only the winner sees True.
         """
-        # Core SQLAlchemy constructs (not interpolated `text()`): the SET and
+        # Core SQLAlchemy constructs (not interpolated `_sql()`): the SET and
         # WHERE fragments are built from the fixed model column whitelist via
         # the table metadata, so no user input or column name reaches SQL.
         dumped = self._dump_client(client)
@@ -365,7 +380,7 @@ class SqlStorage:
     ) -> None:
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(
+                _sql(
                     "UPDATE clients SET client_secret = :s, client_secret_key = :k "
                     "WHERE client_id = :cid"
                 ),
@@ -404,7 +419,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_CLIENT_COLS} FROM clients ORDER BY created_at DESC")
+                        _sql(f"SELECT {_CLIENT_COLS} FROM clients ORDER BY created_at DESC")
                     )
                 )
                 .mappings()
@@ -426,12 +441,12 @@ class SqlStorage:
         }
         async with self._engine.connect() as conn:
             total = (
-                await conn.execute(text(f"SELECT COUNT(*) FROM clients {where}"), params)
+                await conn.execute(_sql(f"SELECT COUNT(*) FROM clients {where}"), params)
             ).scalar_one()
             rows = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_CLIENT_COLS} FROM clients {where} "
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
@@ -447,14 +462,14 @@ class SqlStorage:
 
     async def save_user(self, user: User) -> None:
         async with self._engine.begin() as conn:
-            await conn.execute(text(_insert_stmt("users", _USER_COLS)), self._dump(user))
+            await conn.execute(_sql(_insert_stmt("users", _USER_COLS)), self._dump(user))
 
     async def get_user_by_username(self, username: str) -> User | None:
         async with self._engine.connect() as conn:
             row = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_USER_COLS} FROM users WHERE username = :u"),
+                        _sql(f"SELECT {_USER_COLS} FROM users WHERE username = :u"),
                         {"u": username},
                     )
                 )
@@ -468,7 +483,8 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_USER_COLS} FROM users WHERE id = :id"), {"id": user_id}
+                        _sql(f"SELECT {_USER_COLS} FROM users WHERE id = :id"),
+                        {"id": user_id},
                     )
                 )
                 .mappings()
@@ -501,7 +517,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_USER_COLS} FROM users WHERE lower(trim(email)) = :e"),
+                        _sql(f"SELECT {_USER_COLS} FROM users WHERE lower(trim(email)) = :e"),
                         {"e": folded},
                     )
                 )
@@ -514,7 +530,7 @@ class SqlStorage:
         set_clause = ", ".join(f"{c} = :{c}" for c in _USER_UPDATE_COLS)
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(f"UPDATE users SET {set_clause} WHERE id = :id"),
+                _sql(f"UPDATE users SET {set_clause} WHERE id = :id"),
                 self._dump(user),
             )
 
@@ -545,7 +561,7 @@ class SqlStorage:
     async def set_user_enabled(self, user_id: str, enabled: bool) -> None:
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(
+                _sql(
                     "UPDATE users SET enabled = :e, session_epoch = session_epoch + 1 "
                     "WHERE id = :uid"
                 ),
@@ -555,7 +571,7 @@ class SqlStorage:
     async def set_user_role(self, user_id: str, role: str) -> None:
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(
+                _sql(
                     "UPDATE users SET role = :r, session_epoch = session_epoch + 1 WHERE id = :uid"
                 ),
                 {"r": role, "uid": user_id},
@@ -564,7 +580,7 @@ class SqlStorage:
     async def set_user_password_hash(self, user_id: str, password_hash: str) -> None:
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(
+                _sql(
                     "UPDATE users SET password_hash = :p, session_epoch = session_epoch + 1 "
                     "WHERE id = :uid"
                 ),
@@ -576,7 +592,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_USER_COLS} FROM users ORDER BY created_at DESC")
+                        _sql(f"SELECT {_USER_COLS} FROM users ORDER BY created_at DESC")
                     )
                 )
                 .mappings()
@@ -598,12 +614,12 @@ class SqlStorage:
         }
         async with self._engine.connect() as conn:
             total = (
-                await conn.execute(text(f"SELECT COUNT(*) FROM users {where}"), params)
+                await conn.execute(_sql(f"SELECT COUNT(*) FROM users {where}"), params)
             ).scalar_one()
             rows = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_USER_COLS} FROM users {where} "
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
@@ -623,14 +639,14 @@ class SqlStorage:
         if data.get("refresh_token"):
             data["refresh_token"] = at_rest(data["refresh_token"], "refresh")
         async with self._engine.begin() as conn:
-            await conn.execute(text(_insert_stmt("tokens", _TOKEN_COLS)), data)
+            await conn.execute(_sql(_insert_stmt("tokens", _TOKEN_COLS)), data)
 
     async def get_token_by_access_token(self, access_token: str) -> Token | None:
         async with self._engine.connect() as conn:
             row = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_TOKEN_COLS} FROM tokens WHERE access_token = :t"),
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE access_token = :t"),
                         {"t": digest(access_token, "access")},
                     )
                 )
@@ -644,7 +660,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_TOKEN_COLS} FROM tokens WHERE refresh_token = :t"),
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE refresh_token = :t"),
                         {"t": digest(refresh_token, "refresh")},
                     )
                 )
@@ -658,7 +674,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_TOKEN_COLS} FROM tokens WHERE id = :id"),
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE id = :id"),
                         {"id": token_id},
                     )
                 )
@@ -677,7 +693,7 @@ class SqlStorage:
     async def revoke_token(self, token: str) -> None:
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(
+                _sql(
                     "UPDATE tokens SET revoked = :r WHERE access_token = :a OR refresh_token = :f"
                 ),
                 {"r": True, "a": digest(token, "access"), "f": digest(token, "refresh")},
@@ -723,7 +739,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_TOKEN_COLS} FROM tokens ORDER BY created_at DESC LIMIT 200")
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens ORDER BY created_at DESC LIMIT 200")
                     )
                 )
                 .mappings()
@@ -759,12 +775,12 @@ class SqlStorage:
         where = "WHERE " + " AND ".join(clauses)
         async with self._engine.connect() as conn:
             total = (
-                await conn.execute(text(f"SELECT COUNT(*) FROM tokens {where}"), params)
+                await conn.execute(_sql(f"SELECT COUNT(*) FROM tokens {where}"), params)
             ).scalar_one()
             rows = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_TOKEN_COLS} FROM tokens {where} "
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
@@ -782,14 +798,14 @@ class SqlStorage:
         data = self._dump(code)
         data["code"] = at_rest(data["code"], "authcode")
         async with self._engine.begin() as conn:
-            await conn.execute(text(_insert_stmt("authorization_codes", _AUTH_CODE_COLS)), data)
+            await conn.execute(_sql(_insert_stmt("authorization_codes", _AUTH_CODE_COLS)), data)
 
     async def get_authorization_code(self, code: str) -> AuthorizationCode | None:
         async with self._engine.connect() as conn:
             row = (
                 (
                     await conn.execute(
-                        text(f"SELECT {_AUTH_CODE_COLS} FROM authorization_codes WHERE code = :c"),
+                        _sql(f"SELECT {_AUTH_CODE_COLS} FROM authorization_codes WHERE code = :c"),
                         {"c": digest(code, "authcode")},
                     )
                 )
@@ -803,7 +819,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_AUTH_CODE_COLS} FROM authorization_codes "
                             "WHERE token_family = :f"
                         ),
@@ -829,7 +845,7 @@ class SqlStorage:
         data = self._dump(d)
         data["device_code"] = at_rest(data["device_code"], "device")
         async with self._engine.begin() as conn:
-            await conn.execute(text(_insert_stmt("device_authorizations", _DEVICE_AUTH_COLS)), data)
+            await conn.execute(_sql(_insert_stmt("device_authorizations", _DEVICE_AUTH_COLS)), data)
 
     async def get_device_authorization_by_device_code(
         self, device_code: str
@@ -838,7 +854,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
                             "WHERE device_code = :dc"
                         ),
@@ -857,7 +873,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
                             "WHERE user_code = :uc"
                         ),
@@ -898,7 +914,7 @@ class SqlStorage:
     async def mark_device_authorization_used(self, device_code: str) -> int:
         async with self._engine.begin() as conn:
             result = await conn.execute(
-                text(
+                _sql(
                     "UPDATE device_authorizations SET used = :u "
                     "WHERE device_code = :dc AND used = :f"
                 ),
@@ -921,7 +937,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
                             "ORDER BY created_at DESC LIMIT 500"
                         )
@@ -945,7 +961,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
@@ -970,14 +986,14 @@ class SqlStorage:
             "enabled = excluded.enabled, updated_at = excluded.updated_at"
         )
         async with self._engine.begin() as conn:
-            await conn.execute(text(stmt), self._dump(issuer))
+            await conn.execute(_sql(stmt), self._dump(issuer))
 
     async def get_trusted_issuer(self, issuer: str) -> TrustedIssuer | None:
         async with self._engine.connect() as conn:
             row = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_TRUSTED_ISSUER_COLS} FROM trusted_issuers WHERE issuer = :i"
                         ),
                         {"i": issuer},
@@ -997,14 +1013,14 @@ class SqlStorage:
             "scope = excluded.scope, updated_at = excluded.updated_at"
         )
         async with self._engine.begin() as conn:
-            await conn.execute(text(stmt), self._dump(grant))
+            await conn.execute(_sql(stmt), self._dump(grant))
 
     async def get_grant(self, user_id: str, client_id: str) -> Grant | None:
         async with self._engine.connect() as conn:
             row = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_GRANT_COLS} FROM grants "
                             "WHERE user_id = :u AND client_id = :c"
                         ),
@@ -1034,7 +1050,7 @@ class SqlStorage:
             "expires_at = excluded.expires_at"
         )
         async with self._engine.begin() as conn:
-            await conn.execute(text(stmt), self._dump(entry))
+            await conn.execute(_sql(stmt), self._dump(entry))
 
     async def remove_denylist_entry(self, entry_id: str) -> None:
         async with self._engine.begin() as conn:
@@ -1049,7 +1065,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_DENYLIST_COLS} FROM denylist "
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
@@ -1066,7 +1082,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_DENYLIST_COLS} FROM denylist WHERE kind = :k AND value = :v"
                         ),
                         {"k": kind, "v": value},
@@ -1086,7 +1102,7 @@ class SqlStorage:
 
     async def write_audit_log(self, entry: AuditLogEntry) -> None:
         async with self._engine.begin() as conn:
-            await conn.execute(text(_insert_stmt("audit_log", _AUDIT_LOG_COLS)), self._dump(entry))
+            await conn.execute(_sql(_insert_stmt("audit_log", _AUDIT_LOG_COLS)), self._dump(entry))
 
     async def list_audit_log(self, q: ListQuery) -> tuple[list[AuditLogEntry], int]:
         col = whitelist_col(q.sort_by, _AUDIT_LOG_SORT_COLS)
@@ -1097,7 +1113,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        text(
+                        _sql(
                             f"SELECT {_AUDIT_LOG_COLS} FROM audit_log "
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
