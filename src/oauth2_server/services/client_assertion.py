@@ -118,7 +118,7 @@ def unverified_assertion_subject(assertion: str) -> str | None:
     if not assertion:
         return None
     try:
-        claims = jwt.decode(assertion, options={"verify_signature": False})
+        claims = jwt.decode(assertion, options={"verify_signature": False})  # nosemgrep: python.jwt.security.unverified-jwt-decode.unverified-jwt-decode -- untrusted subject selects candidate client only; full verify before accept (docs/security/static-analysis-dispositions.md)
     except jwt.PyJWTError:
         return None
     sub = claims.get("sub")

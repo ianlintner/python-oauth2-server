@@ -44,7 +44,7 @@ def decode_unverified_claims(token: str) -> dict:
     if not isinstance(token, str):
         return {}
     try:
-        claims = jwt.decode(token, options={"verify_signature": False})
+        claims = jwt.decode(token, options={"verify_signature": False})  # nosemgrep: python.jwt.security.unverified-jwt-decode.unverified-jwt-decode -- reads claims only; auth tokens matched against storage (docs/security/static-analysis-dispositions.md)
     except jwt.PyJWTError:
         return {}
     return claims if isinstance(claims, dict) else {}
@@ -179,14 +179,14 @@ def encode_introspection_jwt(payload: dict, *, keyset: KeySet | None, client: Cl
     """
     signing_key = keyset.current_for_alg("RS256") if keyset is not None else None
     if signing_key is not None:
-        return jwt.encode(
+        return jwt.encode(  # nosemgrep: python.jwt.security.audit.jwt-exposed-data.jwt-python-exposed-data -- signing key is an argument, not claims payload (docs/security/static-analysis-dispositions.md)
             payload,
             signing_key.key_material,
             algorithm="RS256",
             headers={"typ": INTROSPECTION_JWT_TYP, "kid": signing_key.kid},
         )
     if not client.is_public() and client.hmac_secret():
-        return jwt.encode(
+        return jwt.encode(  # nosemgrep: python.jwt.security.audit.jwt-exposed-data.jwt-python-exposed-data -- HMAC key is an argument, not claims payload (docs/security/static-analysis-dispositions.md)
             payload,
             client.hmac_secret(),
             algorithm="HS256",

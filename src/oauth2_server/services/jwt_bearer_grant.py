@@ -76,7 +76,7 @@ def _unverified_header_and_iss(assertion: str) -> tuple[dict, str]:
     except jwt.PyJWTError as exc:
         raise _grant_error("Malformed assertion JWT header") from exc
     try:
-        claims = jwt.decode(assertion, options={"verify_signature": False})
+        claims = jwt.decode(assertion, options={"verify_signature": False})  # nosemgrep: python.jwt.security.unverified-jwt-decode.unverified-jwt-decode -- untrusted issuer selects trust material only; verified decode at :161 (docs/security/static-analysis-dispositions.md)
     except jwt.PyJWTError as exc:
         raise _grant_error("assertion payload is not valid") from exc
     iss = claims.get("iss")
