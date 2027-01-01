@@ -196,3 +196,53 @@ async def test_put_secret_transition_is_atomic_under_race(client_app):
         )
         assert tok.status_code == 400, tok.text
         assert tok.json()["error"] == "invalid_grant"
+
+
+async def test_put_rejects_privileged_grants_even_with_iat_configured(client_app):
+    """R-13 D5: PUT grant policy equals POST's; an IAT config must not turn a
+    registration_access_token holder into a trusted registrant (review 2)."""
+    body = await _register(
+        client_app,
+        {**_BASE, "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"]},
+    )
+    url = f"/connect/register/{body['client_id']}"
+    headers = _auth(body["registration_access_token"])
+    for grant in (
+        "client_credentials",
+        "urn:ietf:params:oauth:grant-type:token-exchange",
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    ):
+        resp = await client_app.put(url, json={**_BASE, "grant_types": [grant]}, headers=headers)
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"] == "invalid_client_metadata"
+
+
+async def test_delete_removes_tokens_independently_of_introspection_auth():
+    """DELETE must genuinely revoke: the issued token row is gone/revoked
+    (defined introspection as client1 cannot prove it for another client)."""
+    async with build_client_app({"dynamic_registration_initial_access_token": "iat"}) as c:
+        body = await _register(
+            c,
+            {**_BASE, "grant_types": ["client_credentials"], "scope": "read"},
+            headers={"Authorization": "Bearer iat"},
+        )
+        cid = body["client_id"]
+        tok = await c.post(
+            "/oauth/token",
+            data={
+                "grant_type": "client_credentials",
+                "scope": "read",
+                "client_id": cid,
+                "client_secret": body["client_secret"],
+            },
+        )
+        assert tok.status_code == 200, tok.text
+        access_token = tok.json()["access_token"]
+        assert await c.storage.get_token_by_access_token(access_token) is not None
+
+        resp = await c.delete(
+            f"/connect/register/{cid}", headers=_auth(body["registration_access_token"])
+        )
+        assert resp.status_code == 204
+        assert await c.storage.get_token_by_access_token(access_token) is None
+        assert await c.storage.get_client(cid) is None
