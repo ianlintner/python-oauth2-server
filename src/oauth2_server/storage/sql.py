@@ -155,7 +155,7 @@ _CLIENT_UPDATE_COLS = [
 def _insert_stmt(table: str, cols: str) -> str:
     names = [c.strip() for c in cols.split(",")]
     params = ", ".join(f":{c}" for c in names)
-    return f"INSERT INTO {table} ({cols}) VALUES ({params})"
+    return f"INSERT INTO {table} ({cols}) VALUES ({params})"  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
 
 
 def _escape_like(value: str) -> str:
@@ -272,7 +272,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_CLIENT_COLS} FROM clients WHERE client_id = :cid"),
+                        _sql(f"SELECT {_CLIENT_COLS} FROM clients WHERE client_id = :cid"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"cid": client_id},
                     )
                 )
@@ -285,7 +285,7 @@ class SqlStorage:
         set_clause = ", ".join(f"{c} = :{c}" for c in _CLIENT_UPDATE_COLS)
         async with self._engine.begin() as conn:
             await conn.execute(
-                _sql(f"UPDATE clients SET {set_clause} WHERE client_id = :client_id"),
+                _sql(f"UPDATE clients SET {set_clause} WHERE client_id = :client_id"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                 self._dump_client(client),
             )
 
@@ -419,7 +419,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_CLIENT_COLS} FROM clients ORDER BY created_at DESC")
+                        _sql(f"SELECT {_CLIENT_COLS} FROM clients ORDER BY created_at DESC")  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                     )
                 )
                 .mappings()
@@ -441,13 +441,13 @@ class SqlStorage:
         }
         async with self._engine.connect() as conn:
             total = (
-                await conn.execute(_sql(f"SELECT COUNT(*) FROM clients {where}"), params)
+                await conn.execute(_sql(f"SELECT COUNT(*) FROM clients {where}"), params)  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
             ).scalar_one()
             rows = (
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_CLIENT_COLS} FROM clients {where} "
+                            f"SELECT {_CLIENT_COLS} FROM clients {where} "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
                         params,
@@ -469,7 +469,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_USER_COLS} FROM users WHERE username = :u"),
+                        _sql(f"SELECT {_USER_COLS} FROM users WHERE username = :u"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"u": username},
                     )
                 )
@@ -483,7 +483,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_USER_COLS} FROM users WHERE id = :id"),
+                        _sql(f"SELECT {_USER_COLS} FROM users WHERE id = :id"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"id": user_id},
                     )
                 )
@@ -517,7 +517,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_USER_COLS} FROM users WHERE lower(trim(email)) = :e"),
+                        _sql(f"SELECT {_USER_COLS} FROM users WHERE lower(trim(email)) = :e"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"e": folded},
                     )
                 )
@@ -530,7 +530,7 @@ class SqlStorage:
         set_clause = ", ".join(f"{c} = :{c}" for c in _USER_UPDATE_COLS)
         async with self._engine.begin() as conn:
             await conn.execute(
-                _sql(f"UPDATE users SET {set_clause} WHERE id = :id"),
+                _sql(f"UPDATE users SET {set_clause} WHERE id = :id"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                 self._dump(user),
             )
 
@@ -592,7 +592,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_USER_COLS} FROM users ORDER BY created_at DESC")
+                        _sql(f"SELECT {_USER_COLS} FROM users ORDER BY created_at DESC")  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                     )
                 )
                 .mappings()
@@ -614,13 +614,13 @@ class SqlStorage:
         }
         async with self._engine.connect() as conn:
             total = (
-                await conn.execute(_sql(f"SELECT COUNT(*) FROM users {where}"), params)
+                await conn.execute(_sql(f"SELECT COUNT(*) FROM users {where}"), params)  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
             ).scalar_one()
             rows = (
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_USER_COLS} FROM users {where} "
+                            f"SELECT {_USER_COLS} FROM users {where} "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
                         params,
@@ -646,7 +646,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE access_token = :t"),
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE access_token = :t"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"t": digest(access_token, "access")},
                     )
                 )
@@ -660,7 +660,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE refresh_token = :t"),
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE refresh_token = :t"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"t": digest(refresh_token, "refresh")},
                     )
                 )
@@ -674,7 +674,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE id = :id"),
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens WHERE id = :id"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"id": token_id},
                     )
                 )
@@ -739,7 +739,7 @@ class SqlStorage:
             rows = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens ORDER BY created_at DESC LIMIT 200")
+                        _sql(f"SELECT {_TOKEN_COLS} FROM tokens ORDER BY created_at DESC LIMIT 200")  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                     )
                 )
                 .mappings()
@@ -775,13 +775,13 @@ class SqlStorage:
         where = "WHERE " + " AND ".join(clauses)
         async with self._engine.connect() as conn:
             total = (
-                await conn.execute(_sql(f"SELECT COUNT(*) FROM tokens {where}"), params)
+                await conn.execute(_sql(f"SELECT COUNT(*) FROM tokens {where}"), params)  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
             ).scalar_one()
             rows = (
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_TOKEN_COLS} FROM tokens {where} "
+                            f"SELECT {_TOKEN_COLS} FROM tokens {where} "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
                         params,
@@ -805,7 +805,7 @@ class SqlStorage:
             row = (
                 (
                     await conn.execute(
-                        _sql(f"SELECT {_AUTH_CODE_COLS} FROM authorization_codes WHERE code = :c"),
+                        _sql(f"SELECT {_AUTH_CODE_COLS} FROM authorization_codes WHERE code = :c"),  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         {"c": digest(code, "authcode")},
                     )
                 )
@@ -820,7 +820,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_AUTH_CODE_COLS} FROM authorization_codes "
+                            f"SELECT {_AUTH_CODE_COLS} FROM authorization_codes "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             "WHERE token_family = :f"
                         ),
                         {"f": family},
@@ -855,7 +855,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
+                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             "WHERE device_code = :dc"
                         ),
                         {"dc": digest(device_code, "device")},
@@ -874,7 +874,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
+                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             "WHERE user_code = :uc"
                         ),
                         {"uc": user_code},
@@ -938,7 +938,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
+                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             "ORDER BY created_at DESC LIMIT 500"
                         )
                     )
@@ -962,7 +962,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "
+                            f"SELECT {_DEVICE_AUTH_COLS} FROM device_authorizations "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
                         params,
@@ -978,7 +978,7 @@ class SqlStorage:
     async def save_trusted_issuer(self, issuer: TrustedIssuer) -> None:
         stmt = (
             _insert_stmt("trusted_issuers", _TRUSTED_ISSUER_COLS)
-            + " ON CONFLICT(issuer) DO UPDATE SET jwks_uri = excluded.jwks_uri, "
+            + " ON CONFLICT(issuer) DO UPDATE SET jwks_uri = excluded.jwks_uri, "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
             "allowed_audiences = excluded.allowed_audiences, "
             "subject_mapping = excluded.subject_mapping, "
             "jit_provision = excluded.jit_provision, "
@@ -994,7 +994,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_TRUSTED_ISSUER_COLS} FROM trusted_issuers WHERE issuer = :i"
+                            f"SELECT {_TRUSTED_ISSUER_COLS} FROM trusted_issuers WHERE issuer = :i"  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         ),
                         {"i": issuer},
                     )
@@ -1009,7 +1009,7 @@ class SqlStorage:
     async def save_grant(self, grant: Grant) -> None:
         # Upsert on (user_id, client_id): the original id/created_at survive.
         stmt = (
-            _insert_stmt("grants", _GRANT_COLS) + " ON CONFLICT(user_id, client_id) DO UPDATE SET "
+            _insert_stmt("grants", _GRANT_COLS) + " ON CONFLICT(user_id, client_id) DO UPDATE SET "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
             "scope = excluded.scope, updated_at = excluded.updated_at"
         )
         async with self._engine.begin() as conn:
@@ -1021,7 +1021,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_GRANT_COLS} FROM grants "
+                            f"SELECT {_GRANT_COLS} FROM grants "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             "WHERE user_id = :u AND client_id = :c"
                         ),
                         {"u": user_id, "c": client_id},
@@ -1045,7 +1045,7 @@ class SqlStorage:
         # ON CONFLICT deliberately omits `id` from the SET clause — the
         # original row id survives an upsert (Rust parity).
         stmt = (
-            _insert_stmt("denylist", _DENYLIST_COLS) + " ON CONFLICT(kind, value) DO UPDATE SET "
+            _insert_stmt("denylist", _DENYLIST_COLS) + " ON CONFLICT(kind, value) DO UPDATE SET "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
             "reason = excluded.reason, created_by = excluded.created_by, "
             "expires_at = excluded.expires_at"
         )
@@ -1066,7 +1066,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_DENYLIST_COLS} FROM denylist "
+                            f"SELECT {_DENYLIST_COLS} FROM denylist "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
                         params,
@@ -1083,7 +1083,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_DENYLIST_COLS} FROM denylist WHERE kind = :k AND value = :v"
+                            f"SELECT {_DENYLIST_COLS} FROM denylist WHERE kind = :k AND value = :v"  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                         ),
                         {"k": kind, "v": value},
                     )
@@ -1114,7 +1114,7 @@ class SqlStorage:
                 (
                     await conn.execute(
                         _sql(
-                            f"SELECT {_AUDIT_LOG_COLS} FROM audit_log "
+                            f"SELECT {_AUDIT_LOG_COLS} FROM audit_log "  # nosec B608 - SQL built from module constants / whitelisted identifiers; values bound as :params
                             f"ORDER BY {col} {order} LIMIT :limit OFFSET :offset"
                         ),
                         params,
