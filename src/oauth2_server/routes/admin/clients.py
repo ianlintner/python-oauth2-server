@@ -261,7 +261,7 @@ async def _best_effort_revoke_by_client(storage, client_id: str) -> None:
     try:
         await storage.revoke_tokens_by_client_id(client_id)
     except Exception:
-        logger.warning("failed to revoke tokens for client_id=%s", client_id, exc_info=True)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure -- logs client_id, not a secret (docs/security/static-analysis-dispositions.md)
+        logger.warning("failed to revoke tokens for client_id=%s", client_id, exc_info=True)
 
 
 def _invalidate_jwks_cache(request: Request, *clients: Client) -> None:

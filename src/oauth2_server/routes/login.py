@@ -21,7 +21,7 @@ services/ratelimit.py for the credential-stuffing rationale).
 from __future__ import annotations
 
 import html
-import importlib.resources  # nosemgrep: python.lang.compatibility.python37.python37-compatibility-importlib2 -- runtime floor is Python 3.12 (docs/security/static-analysis-dispositions.md)
+import importlib.resources
 import logging
 import secrets
 
