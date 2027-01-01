@@ -232,7 +232,13 @@ def is_valid_jwks_uri(uri: str) -> bool:
     pins the connection to it at dispatch time; network-layer egress
     filtering remains the deployment's responsibility.
     """
-    parsed = urlparse(uri)
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        # e.g. an unmatched IPv6 bracket (`https://[::1/bc`) — urlparse raises
+        # eagerly or lazily when reading `.netloc` depending on the Python
+        # version; treat any malformed URL as invalid rather than a 500.
+        return False
     if parsed.scheme != "https" or not parsed.netloc:
         return False
     if parsed.fragment or uri.endswith("#"):

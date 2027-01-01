@@ -818,3 +818,34 @@ async def test_management_returns_403_when_registration_disabled():
         assert resp.status_code == 403
         resp = await c.delete("/connect/register/whatever")
         assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("uri", ["https://[::1/bc", "not-a-url", "https://user@:80/"])
+async def test_registration_malformed_jwks_uri_returns_400_not_500(client, uri):
+    """Round 5 regression: a malformed `jwks_uri` must be rejected at intake as
+    `400 invalid_client_metadata`, not escape as a `urlparse` ValueError (500)."""
+    before = len(await client.storage.list_all_clients())
+    resp = await client.post(
+        "/connect/register",
+        json={**_BASE, "jwks_uri": uri},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.json()["error"] == "invalid_client_metadata"
+    assert len(await client.storage.list_all_clients()) == before
+
+
+async def test_put_malformed_jwks_uri_returns_400_not_500(client):
+    """The PUT path shares metadata validation; a malformed `jwks_uri` there
+    also returns `400 invalid_client_metadata` instead of crashing."""
+    body = await _register(client, {**_BASE, "token_endpoint_auth_method": "none"})
+    url = f"/connect/register/{body['client_id']}"
+    headers = _auth(body["registration_access_token"])
+    resp = await client.put(
+        url,
+        json={**_BASE, "jwks_uri": "https://[::1/bc"},
+        headers=headers,
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.json()["error"] == "invalid_client_metadata"
