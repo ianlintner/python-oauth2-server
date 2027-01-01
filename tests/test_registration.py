@@ -474,6 +474,31 @@ async def test_registration_empty_scope_allowlist_denies_all_scopes():
         assert resp.status_code == 201
 
 
+async def test_put_shares_redirect_validation_and_issuer_normalization(client):
+    body = await _register(client)
+    url = f"/connect/register/{body['client_id']}"
+    headers = _auth(body["registration_access_token"])
+    # Invalid redirect URI on PUT reports 400 invalid_redirect_uri, the same
+    # RFC 7591 §3.2.2 code as POST (no urlparse ValueError -> 500).
+    for uri in ("not-a-url", "https://[::1/bc"):
+        resp = await client.put(url, json={"redirect_uris": [uri]}, headers=headers)
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"] == "invalid_redirect_uri"
+    # Trailing-slash issuer still yields a usable registration_client_uri that
+    # GET serves back unchanged.
+    async with build_client_app({"issuer": "https://auth.example.com/"}) as c:
+        b = await _register(c)
+        u = f"/connect/register/{b['client_id']}"
+        assert b["registration_client_uri"] == "https://auth.example.com" + u
+        resp = await c.put(
+            u,
+            json={"redirect_uris": ["https://app.example/cb"]},
+            headers=_auth(b["registration_access_token"]),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["registration_client_uri"] == b["registration_client_uri"]
+
+
 async def test_registration_accepts_allowlisted_scope_and_grants(client):
     resp = await client.post(
         "/connect/register",
